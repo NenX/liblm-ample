@@ -60,7 +60,7 @@
     "napi:prepare": "pnpm napi:createNpmDirs && pnpm napi:artifacts",
     "_preversion": "napi build --platform && git add .",
     "_version": "napi version",
-    "prepare": "husky"
+    "_prepare": "husky"
   },
   "devDependencies": {
     "@emnapi/core": "^1.5.0",
