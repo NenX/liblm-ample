@@ -36,7 +36,7 @@
     "rollup": "^2.70.2"
   },
   "dependencies": {
-    "@lm_fe/static": "^0.2.18",
+    "@lm_fe/static": "workspace:^",
     "@noah-libjs/utils": "latest",
     "@rspack/plugin-react-refresh": "1.6.0",
     "chalk": "^4.1.2",
