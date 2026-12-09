@@ -6,6 +6,13 @@ use crate::util::{CheckVersion, error::MyResult, run_command, run_command_spawn}
 
 pub const CONFIG_FILE: &str = "node_modules/@lm_fe/scripts/assets/config.js";
 
+/// 打包产物目录
+pub const PACK_DIR: &str = "lm_packet";
+/// 兼容的打包产物目录别名
+pub const PACK_DIR_ALIAS: &str = "lm_pack";
+/// 记录最新打包产物文件名的文件
+pub const LATEST_PACK: &str = "latest";
+
 pub fn format_date_time() -> String {
   let now = Local::now();
 
@@ -41,10 +48,10 @@ pub fn simple_encrypt_str(data: &str) -> String {
     .split("")
     .filter(|x| !x.is_empty())
     .enumerate()
-    .filter_map(|(idx, x)| {
+    .map(|(idx, x)| {
       let b = x.bytes().next().unwrap();
       let res = !(b as isize) + (idx as isize) * 119;
-      Some(res.to_string())
+      res.to_string()
     });
   let aa: Vec<_> = aa.collect();
 

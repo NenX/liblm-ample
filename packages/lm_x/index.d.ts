@@ -9,3 +9,11 @@ export declare function cli(args: Array<string>): Promise<A>
 export declare function plus100(input: number): number
 
 export declare function prompt(): Promise<void>
+
+/**
+ * 在服务器启动 HTTP 服务，接收 tar.gz 部署包并解压到配置文件指定的目录。
+ *
+ * - `port`: 监听端口，优先级高于配置文件
+ * - `config`: 配置文件路径，默认读取进程目录下的 `lm_x.config.json`
+ */
+export declare function serve(port?: number | undefined | null, config?: string | undefined | null): Promise<void>

@@ -1,18 +1,14 @@
-
 use std::path::Path;
 use tokio::{fs, time::Instant};
 
 use crate::util::{
-  CONFIG_FILE, MyResult, format_date_time_underscore, mov_public_items, pre_work, run_command_spawn, run_command_spawn_envs
+  CONFIG_FILE, LATEST_PACK, MyResult, PACK_DIR, format_date_time_underscore, mov_public_items,
+  pre_work, run_command_spawn, run_command_spawn_envs,
 };
-
-const PACK_DIR: &str = "lm_packet";
-const LATEST_PACK: &str = "latest";
 
 pub async fn do_build() -> MyResult<()> {
   let (env_m, check_v) = pre_work(false).await?;
   let name = env_m.get("APP_KEY").cloned().unwrap();
-
 
   let mut build_task =
     run_command_spawn_envs(&format!("rspack build -c {}", CONFIG_FILE), env_m).await?;

@@ -21,6 +21,7 @@
     "index.d.ts",
     "index.js",
     "browser.js",
+    "lm_x.config.example.json",
     "bin"
   ],
   "bin": {
