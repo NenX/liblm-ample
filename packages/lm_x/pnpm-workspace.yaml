@@ -10,3 +10,4 @@ allowBuilds:
   vue-demi: true
   x-data-spreadsheet: true
   husky: true
+  nx: true
