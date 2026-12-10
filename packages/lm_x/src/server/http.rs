@@ -33,9 +33,6 @@ struct AppState {
 }
 
 pub async fn run(config: ServerConfig, port: u16) -> MyResult<()> {
-  let deploy_dir = config.deploy_dir.clone();
-  fs::create_dir_all(&deploy_dir).await?;
-
   let state = AppState {
     config: Arc::new(config),
     deploy_lock: Arc::new(Mutex::new(())),
@@ -48,7 +45,7 @@ pub async fn run(config: ServerConfig, port: u16) -> MyResult<()> {
 
   let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
   println!("部署服务已启动: http://0.0.0.0:{port}/upload");
-  println!("解压目录: {}", deploy_dir.display());
+  println!("解压目录: 使用包类型作为目录（相对于当前进程目录）");
 
   axum::serve(listener, app).await?;
   Ok(())
@@ -92,7 +89,7 @@ async fn handle_upload(state: AppState, multipart: &mut Multipart) -> MyResult<V
     }
 
     original_name = field.file_name().unwrap_or("upload.tar.gz").to_string();
-    package_timestamp_suffix(archive_file_name(&original_name))?;
+    package_type(archive_file_name(&original_name))?;
     let temp = std::env::temp_dir().join(format!(
       "lm_x_upload_{}_{}_{}.tar.gz",
       std::process::id(),
@@ -116,8 +113,8 @@ async fn handle_upload(state: AppState, multipart: &mut Multipart) -> MyResult<V
     return Err("未接收到 file 字段".into());
   };
 
-  let deploy_dir = state.config.deploy_dir.clone();
   let archive_name = archive_file_name(&original_name).to_string();
+  let deploy_dir = PathBuf::from(package_type(&archive_name)?);
   println!(
     "收到部署包 {original_name}，开始解压到 {}",
     deploy_dir.display()
@@ -176,6 +173,7 @@ fn extract(src: &Path, dst: &Path, archive_name: &str) -> MyResult<()> {
   let file = std::fs::File::open(src)?;
   let decoder = flate2::read::GzDecoder::new(file);
   let mut archive = tar::Archive::new(decoder);
+  std::fs::create_dir_all(dst)?;
   clear_dir_contents(dst)?;
   archive.unpack(dst)?;
   std::fs::copy(src, dst.join(archive_name))?;
@@ -295,38 +293,30 @@ fn archive_file_name(name: &str) -> &str {
   }
 }
 
-fn package_timestamp_suffix(name: &str) -> MyResult<&str> {
+fn package_type(name: &str) -> MyResult<&str> {
   let stem = name
     .strip_suffix(".tar.gz")
     .ok_or("部署包文件名必须以 .tar.gz 结尾")?;
-  let (prefix, time) = stem
-    .rsplit_once('_')
-    .ok_or("部署包文件名必须以 YY_MMDD_HHMM.tar.gz 结尾")?;
-  let (prefix, date) = prefix
-    .rsplit_once('_')
-    .ok_or("部署包文件名必须以 YY_MMDD_HHMM.tar.gz 结尾")?;
-  let (prefix, year) = prefix
-    .rsplit_once('_')
-    .ok_or("部署包文件名必须以 YY_MMDD_HHMM.tar.gz 结尾")?;
+  let (package_type, timestamp) = stem
+    .split_once('_')
+    .ok_or("部署包文件名格式应为 包类型_YY_MMDD_HHMM.tar.gz，例如 gysy_26_1208_1531.tar.gz")?;
 
-  if prefix.is_empty()
-    || year.len() != 2
-    || date.len() != 4
-    || time.len() != 4
-    || !year.bytes().all(|byte| byte.is_ascii_digit())
-    || !date.bytes().all(|byte| byte.is_ascii_digit())
-    || !time.bytes().all(|byte| byte.is_ascii_digit())
+  if package_type.is_empty()
+    || !package_type
+      .bytes()
+      .all(|byte| byte.is_ascii_alphanumeric())
   {
     return Err(
-      "部署包文件名必须以 YY_MMDD_HHMM.tar.gz 结尾，例如 gysy_26_1208_1531.tar.gz".into(),
+      "部署包文件名第一个下划线前必须是仅包含字母和数字的包类型，例如 gysy_26_1208_1531.tar.gz"
+        .into(),
     );
   }
 
-  let suffix = &stem[prefix.len() + 1..];
-  if chrono::NaiveDateTime::parse_from_str(suffix, "%y_%m%d_%H%M").is_err() {
-    return Err("部署包文件名中的日期时间后缀无效，应为 YY_MMDD_HHMM".into());
+  if chrono::NaiveDateTime::parse_from_str(timestamp, "%y_%m%d_%H%M").is_err() {
+    return Err("部署包文件名中的日期时间无效，应为 YY_MMDD_HHMM".into());
   }
-  Ok(suffix)
+
+  Ok(package_type)
 }
 
 fn clear_dir_contents(dir: &Path) -> MyResult<()> {
@@ -346,9 +336,7 @@ fn clear_dir_contents(dir: &Path) -> MyResult<()> {
 
 #[cfg(test)]
 mod tests {
-  use super::{
-    archive_file_name, deploy_cache_dir, extract, package_timestamp_suffix, process_upload,
-  };
+  use super::{archive_file_name, deploy_cache_dir, extract, package_type, process_upload};
   use std::{
     fs,
     path::Path,
@@ -400,6 +388,24 @@ mod tests {
     fs::remove_dir_all(dir).unwrap();
   }
 
+  #[test]
+  fn extract_creates_missing_deploy_dir() {
+    let dir = std::env::temp_dir().join(format!(
+      "lm_x_create_test_{}_{}",
+      std::process::id(),
+      TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let deploy_dir = dir.join("gysy");
+
+    let archive_path = dir.join("bundle.tar.gz");
+    create_test_archive(&archive_path, "new.txt", b"new");
+
+    extract(&archive_path, &deploy_dir, "gysy_26_1208_1531.tar.gz").unwrap();
+
+    assert_eq!(fs::read(deploy_dir.join("new.txt")).unwrap(), b"new");
+    fs::remove_dir_all(dir).unwrap();
+  }
   #[test]
   fn process_upload_caches_package_and_skips_duplicate_deployment() {
     let dir = std::env::temp_dir().join(format!(
@@ -466,12 +472,15 @@ mod tests {
   }
 
   #[test]
-  fn package_name_requires_valid_timestamp_suffix() {
+  fn package_name_requires_type_and_timestamp() {
+    assert_eq!(package_type("gysy_26_1208_1531.tar.gz").unwrap(), "gysy");
     assert_eq!(
-      package_timestamp_suffix("gysy_26_1208_1531.tar.gz").unwrap(),
-      "26_1208_1531"
+      package_type("gysy26_26_1208_1531.tar.gz").unwrap(),
+      "gysy26"
     );
-    assert!(package_timestamp_suffix("gysy_latest.tar.gz").is_err());
-    assert!(package_timestamp_suffix("gysy_26_1328_1531.tar.gz").is_err());
+    assert!(package_type("gy-sy_26_1208_1531.tar.gz").is_err());
+    assert!(package_type("_26_1208_1531.tar.gz").is_err());
+    assert!(package_type("gysy_latest.tar.gz").is_err());
+    assert!(package_type("gysy_26_1328_1531.tar.gz").is_err());
   }
 }

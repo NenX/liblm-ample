@@ -1,5 +1,4 @@
 {
-  "deployDir": "./dist",
   "port": 9527,
   "token": ""
 }

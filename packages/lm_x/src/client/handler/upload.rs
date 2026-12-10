@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use inquire::{Confirm, Select};
+use inquire::Select;
 
 use crate::{
   client::argment::UploadArgs,
@@ -142,22 +142,20 @@ async fn select_package(args: &UploadArgs) -> MyResult<PathBuf> {
     .await
     .ok()
     .map(|x| x.trim().to_string());
-  if let Some(latest_path) = latest
-    .as_deref()
-    .and_then(|latest| find_latest_package(latest, &packages))
-  {
-    let latest_name = latest_path
-      .file_name()
-      .unwrap()
-      .to_string_lossy()
-      .to_string();
-    let upload_latest = Confirm::new(&format!("是否上传最新打包产物 {latest_name}？"))
-      .with_default(true)
-      .prompt()
-      .map_err(|_| "已取消上传")?;
-    if upload_latest {
+  if args.latest {
+    if let Some(latest_path) = latest
+      .as_deref()
+      .and_then(|latest| find_latest_package(latest, &packages))
+    {
+      let latest_name = latest_path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+      println!("使用 latest 指向的包: {latest_name}");
       return Ok(latest_path.clone());
     }
+    println!("latest 指向的包不存在，请手动选择要上传的包");
   }
 
   let start = latest

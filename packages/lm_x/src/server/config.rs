@@ -14,7 +14,6 @@ pub const DEFAULT_CONFIG_FILE: &str = "lm_x.config.json";
 pub const DEFAULT_PORT: u16 = 9527;
 
 const DEFAULT_CONFIG: &str = r#"{
-  "deployDir": "./dist",
   "port": 9527,
   "token": ""
 }"#;
@@ -22,9 +21,6 @@ const DEFAULT_CONFIG: &str = r#"{
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerConfig {
-  /// 解压目标目录，相对路径基于进程当前目录
-  #[serde(alias = "deploy_dir")]
-  pub deploy_dir: PathBuf,
   /// 监听端口，优先级低于启动参数
   #[serde(default)]
   pub port: Option<u16>,
@@ -91,7 +87,6 @@ mod tests {
     let config = ServerConfig::load_path(&path, true).unwrap();
 
     assert!(path.is_file());
-    assert_eq!(config.deploy_dir, std::path::Path::new("./dist"));
     assert_eq!(config.port, Some(9527));
     assert_eq!(config.token.as_deref(), Some(""));
     fs::remove_dir_all(dir).unwrap();

@@ -29,6 +29,9 @@ pub struct UploadArgs {
   /// 直接指定要上传的包（文件名或路径），不传则交互选择
   #[arg(short, long)]
   pub package: Option<String>,
+  /// 默认上传 latest 文件指向的包，该包不存在时再交互选择
+  #[arg(short, long)]
+  pub latest: bool,
 }
 
 #[derive(Args, Clone, Debug, Default)]
