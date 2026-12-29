@@ -6,7 +6,7 @@ pub async fn do_libdev() -> MyResult<()> {
   if !is_existed {
     let prompter = inquire::Text::new("请输入你 Fork 后的 liblm 仓库地址");
     let Ok(project) = prompter.prompt() else {
-      std::process::exit(0)
+      return Err("已取消库开发准备".into());
     };
 
     let url = format!("cd .. && git clone {}", project);

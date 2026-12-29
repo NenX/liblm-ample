@@ -573,6 +573,7 @@ if (!nativeBinding) {
 
 module.exports = nativeBinding
 module.exports.cli = nativeBinding.cli
+module.exports.gui = nativeBinding.gui
 module.exports.plus100 = nativeBinding.plus100
 module.exports.prompt = nativeBinding.prompt
 module.exports.serve = nativeBinding.serve

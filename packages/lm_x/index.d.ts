@@ -6,6 +6,8 @@ export interface A {
 
 export declare function cli(args: Array<string>): Promise<A>
 
+export declare function gui(): void
+
 export declare function plus100(input: number): number
 
 export declare function prompt(): Promise<void>

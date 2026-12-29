@@ -1,0 +1,1613 @@
+use std::{
+  sync::{Arc, Mutex, mpsc},
+  thread,
+  time::Duration,
+};
+
+use slint::{Timer, TimerMode};
+use tokio::{runtime::Builder, sync::watch};
+
+use crate::{
+  client::{
+    argment::{SubCmd, UploadArgs},
+    handle::do_handle,
+  },
+  util::{
+    LATEST_PACK, MyError, MyResult, PACK_DIR, command_context_thread_init, create_command_context,
+    enter_command_context, remove_command_context, stop_task_commands,
+  },
+};
+
+const DEFAULT_SERVER_ADDRESSES: [&str; 2] = [
+  "http://120.78.156.10:3351/lm_x",
+  "http://192.168.124.53:9527",
+];
+
+const STOPPED_BY_USER: &str = "用户已停止当前任务";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuiCommand {
+  Start,
+  Build,
+  Install,
+  Upload,
+  LibDev,
+}
+
+const GUI_COMMANDS: [GuiCommand; 5] = [
+  GuiCommand::Start,
+  GuiCommand::Build,
+  GuiCommand::Install,
+  GuiCommand::Upload,
+  GuiCommand::LibDev,
+];
+
+impl GuiCommand {
+  fn index(self) -> usize {
+    GUI_COMMANDS
+      .iter()
+      .position(|command| *command == self)
+      .expect("all GUI commands are listed in GUI_COMMANDS")
+  }
+
+  fn from_index(index: usize) -> Option<Self> {
+    GUI_COMMANDS.get(index).copied()
+  }
+
+  fn action(self) -> &'static str {
+    match self {
+      GuiCommand::Start => "start",
+      GuiCommand::Build => "build",
+      GuiCommand::Install => "install",
+      GuiCommand::Upload => "upload",
+      GuiCommand::LibDev => "libdev",
+    }
+  }
+
+  fn title(self) -> &'static str {
+    match self {
+      GuiCommand::Start => "启动开发服务",
+      GuiCommand::Build => "打包",
+      GuiCommand::Install => "安装依赖",
+      GuiCommand::Upload => "上传部署包",
+      GuiCommand::LibDev => "库开发准备",
+    }
+  }
+
+  fn description(self) -> &'static str {
+    match self {
+      GuiCommand::Start => "启动本地开发服务，实时查看开发运行日志。",
+      GuiCommand::Build => "打包当前项目并生成部署压缩包，完成后自动刷新部署包列表。",
+      GuiCommand::Install => "使用 pnpm 安装项目依赖，并同步静态资源与环境脚本。",
+      GuiCommand::Upload => "选择部署服务、Token 与 lm_packet 下的 tar.gz 包上传到部署服务。",
+      GuiCommand::LibDev => "准备 liblm 库开发环境，同步工作区配置并初始化依赖。",
+    }
+  }
+
+  fn action_label(self) -> &'static str {
+    match self {
+      GuiCommand::Start => "启动开发服务",
+      GuiCommand::Build => "开始打包",
+      GuiCommand::Install => "安装依赖",
+      GuiCommand::Upload => "上传部署包",
+      GuiCommand::LibDev => "开始准备",
+    }
+  }
+}
+
+slint::slint! {
+    #[edition = "1.19"]
+    import { ScrollView, VerticalBox, HorizontalBox } from "std-widgets.slint";
+
+    struct CommandEntry {
+        id: int,
+        title: string,
+        status: string,
+        running: bool,
+    }
+
+    component AppButton inherits Rectangle {
+        in property <string> text;
+        in property <bool> primary: false;
+        in property <bool> enabled: true;
+        out property <bool> has-focus: focus-scope.has-focus;
+        callback clicked;
+
+        min-width: 96px;
+        min-height: 38px;
+        border-radius: 8px;
+        border-width: focus-scope.has-focus ? 2px : 1px;
+        border-color: focus-scope.has-focus ? #f59e0b : (root.primary ? #1d4ed8 : #64748b);
+        background: !root.enabled ? #e5e7eb : (root.primary ? (pointer-area.pressed ? #1e3a8a : (pointer-area.has-hover ? #1e40af : #1d4ed8)) : (pointer-area.pressed ? #d1d5db : (pointer-area.has-hover ? #e5e7eb : #ffffff)));
+        accessible-role: button;
+        accessible-enabled: root.enabled;
+        accessible-label: root.text;
+        accessible-action-default => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
+        forward-focus: focus-scope;
+
+        Text {
+            text: root.text;
+            color: !root.enabled ? #4b5563 : (root.primary ? #ffffff : #111827);
+            font-size: 14px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+            width: parent.width;
+            height: parent.height;
+        }
+
+        pointer-area := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: pointer;
+            clicked => { root.clicked(); }
+        }
+
+        focus-scope := FocusScope {
+            x: 0;
+            width: 0;
+            enabled: root.enabled;
+            key-pressed(event) => {
+                if (event.text == Key.Space || event.text == Key.Return) {
+                    pointer-area.clicked();
+                    return accept;
+                }
+                return reject;
+            }
+        }
+    }
+
+    component AppLineEdit inherits Rectangle {
+        in-out property <string> text;
+        in property <string> placeholder-text;
+        in property <InputType> input-type: InputType.text;
+        out property <bool> has-focus: input.has-focus;
+
+        horizontal-stretch: 1;
+        min-width: 220px;
+        min-height: 40px;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: input.has-focus ? #1d4ed8 : #64748b;
+        background: #ffffff;
+        clip: true;
+        forward-focus: input;
+        accessible-role: text-input;
+        accessible-value <=> root.text;
+        accessible-placeholder-text: root.placeholder-text;
+
+        input := TextInput {
+            x: 12px;
+            width: parent.width - 24px;
+            height: parent.height;
+            accessible-role: none;
+            text <=> root.text;
+            input-type: root.input-type;
+            color: #111827;
+            selection-background-color: #1d4ed8;
+            selection-foreground-color: #ffffff;
+            font-family: "Segoe UI";
+            font-size: 14px;
+            vertical-alignment: center;
+        }
+
+        if root.text == "": Text {
+            x: 12px;
+            width: parent.width - 24px;
+            height: parent.height;
+            text: root.placeholder-text;
+            color: #64748b;
+            font-family: "Segoe UI";
+            font-size: 14px;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+
+    component AppSelect inherits VerticalBox {
+        in property <[string]> model;
+        in property <string> placeholder;
+        in-out property <string> current-value;
+        in-out property <bool> expanded: false;
+
+        horizontal-stretch: 1;
+        spacing: 4px;
+
+        AppButton {
+            text: root.expanded
+              ? "收起选项"
+              : ((root.current-value == "" ? root.placeholder : root.current-value) + "  ▾");
+            enabled: root.model.length > 0;
+            horizontal-stretch: 1;
+            clicked => { root.expanded = !root.expanded; }
+        }
+
+        if root.expanded: Rectangle {
+            height: min(root.model.length * 40px, 200px);
+            background: #ffffff;
+            border-color: #64748b;
+            border-width: 1px;
+            border-radius: 6px;
+            ScrollView {
+                width: parent.width;
+                height: parent.height;
+                VerticalBox {
+                    width: parent.width;
+                    for option in root.model: AppButton {
+                        text: option;
+                        primary: root.current-value == option;
+                        horizontal-stretch: 1;
+                        clicked => {
+                            root.current-value = option;
+                            root.expanded = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    component CommandNavButton inherits Rectangle {
+        in property <CommandEntry> entry;
+        in property <bool> selected;
+        callback clicked;
+
+        min-height: 56px;
+        horizontal-stretch: 1;
+        vertical-stretch: 0;
+        clip: true;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: root.selected ? #1d4ed8 : (root.entry.running ? #d97706 : #cbd5e1);
+        background: root.selected ? #dbeafe : (area.has-hover ? #f1f5f9 : (root.entry.running ? #fff7ed : #ffffff));
+
+        area := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.clicked(); }
+        }
+
+        VerticalBox {
+            padding-left: 10px;
+            padding-right: 10px;
+            padding-top: 5px;
+            padding-bottom: 5px;
+            spacing: 2px;
+
+            HorizontalBox {
+                spacing: 6px;
+                Text {
+                    text: root.entry.title;
+                    color: #111827;
+                    font-size: 14px;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+                if root.entry.running: Text {
+                    text: "●";
+                    color: #d97706;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                }
+            }
+            Text {
+                text: root.entry.running ? "执行中" : root.entry.status;
+                color: root.entry.running ? #b45309 : #64748b;
+                font-size: 12px;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+        }
+    }
+
+    component OutputScrollView inherits ScrollView {
+        in-out property <bool> follow-output: true;
+
+        changed content-height => {
+            if (root.follow-output) {
+                root.content-y = -max(root.content-height - root.visible-height, 0px);
+            }
+        }
+        changed visible-height => {
+            if (root.follow-output) {
+                root.content-y = -max(root.content-height - root.visible-height, 0px);
+            }
+        }
+        changed follow-output => {
+            if (root.follow-output) {
+                root.content-y = -max(root.content-height - root.visible-height, 0px);
+            }
+        }
+        scrolled => {
+            root.follow-output =
+              root.content-y <= -max(root.content-height - root.visible-height, 0px) + 2px;
+        }
+
+        @children
+    }
+
+    export component MainWindow inherits Window {
+        title: "lm_x 客户端";
+        preferred-width: 1040px;
+        preferred-height: 700px;
+        min-width: 760px;
+        min-height: 520px;
+        background: #f8fafc;
+        default-font-family: "Segoe UI";
+        default-font-size: 14px;
+
+        in-out property <int> active-command: 0;
+        in-out property <string> active-title: "";
+        in-out property <string> active-description: "";
+        in-out property <string> active-action-label: "";
+        in-out property <bool> active-running: false;
+        in-out property <string> active-status: "尚未执行";
+        in-out property <string> server: "";
+        in-out property <string> token: "";
+        in-out property <string> package: "";
+        in-out property <[string]> package-options: [];
+        in-out property <[string]> server-options: [];
+        in-out property <bool> show-server-manager: false;
+        in-out property <string> new-server: "";
+        in-out property <bool> is-windows: false;
+        in-out property <string> latest-package: "";
+        in-out property <string> status: "就绪";
+        in-out property <[CommandEntry]> commands: [];
+        in-out property <string> output: "";
+        in-out property <styled-text> styled-output: @markdown("");
+        in-out property <bool> follow-output: true;
+        callback select-command(int);
+        callback run-command(int);
+        callback stop-command();
+        callback open-link(string);
+        callback open-package();
+        callback save-server(string);
+        callback remove-server(string);
+
+        VerticalBox {
+            padding: 12px;
+            spacing: 10px;
+
+
+            HorizontalBox {
+                spacing: 10px;
+                vertical-stretch: 1;
+
+                Rectangle {
+                    width: 236px;
+                    vertical-stretch: 1;
+                    background: #e9eef5;
+                    border-color: #cbd5e1;
+                    border-width: 1px;
+                    border-radius: 12px;
+                    VerticalBox {
+                        padding: 8px;
+                        spacing: 8px;
+                        Text {
+                            text: "指令菜单";
+                            font-size: 15px;
+                            color: #111827;
+                        }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalBox {
+                                width: parent.width;
+                                spacing: 6px;
+                                for command in root.commands: CommandNavButton {
+                                    entry: command;
+                                    selected: root.active-command == command.id;
+                                    clicked => { root.select-command(command.id); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    vertical-stretch: 1;
+                    background: #ffffff;
+                    border-color: #cbd5e1;
+                    border-width: 1px;
+                    border-radius: 12px;
+                    VerticalBox {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        HorizontalBox {
+                            spacing: 10px;
+                            VerticalBox {
+                                horizontal-stretch: 1;
+                                spacing: 3px;
+                                Text {
+                                    text: root.active-title;
+                                    font-size: 20px;
+                                    color: #111827;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: root.active-description;
+                                    color: #475569;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            if root.active-running: Rectangle {
+                                min-width: 100px;
+                                height: 32px;
+                                border-radius: 16px;
+                                background: #fff7ed;
+                                border-color: #d97706;
+                                border-width: 1px;
+                                Text {
+                                    text: "● 执行中";
+                                    color: #b45309;
+                                    font-size: 13px;
+                                    width: parent.width;
+                                    height: parent.height;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        if root.active-command == 3: Rectangle {
+                            background: #f8fafc;
+                            border-color: #e2e8f0;
+                            border-width: 1px;
+                            border-radius: 8px;
+                            VerticalBox {
+                                padding: 8px;
+                                spacing: 6px;
+                                HorizontalBox {
+                                    spacing: 10px;
+                                    AppSelect {
+                                        model: root.server-options;
+                                        current-value <=> root.server;
+                                        placeholder: "选择部署服务地址（必选）";
+                                    }
+                                    AppButton {
+                                        text: root.show-server-manager ? "关闭地址管理" : "管理服务地址";
+                                        primary: root.show-server-manager;
+                                        clicked => { root.show-server-manager = !root.show-server-manager; }
+                                    }
+                                }
+                                if root.show-server-manager: Rectangle {
+                                    background: #eef2f6;
+                                    border-color: #94a3b8;
+                                    border-width: 1px;
+                                    border-radius: 8px;
+                                    VerticalBox {
+                                        padding: 8px;
+                                        spacing: 6px;
+                                        Text {
+                                            text: "地址保存在 lm_packet/server（每行一个地址）";
+                                            color: #1f2937;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                        HorizontalBox {
+                                            spacing: 8px;
+                                            AppLineEdit {
+                                                min-width: 180px;
+                                                text <=> root.new-server;
+                                                placeholder-text: "输入 http://192.168.1.10:9527";
+                                            }
+                                            AppButton {
+                                                text: "保存地址";
+                                                primary: true;
+                                                enabled: root.new-server != "";
+                                                clicked => { root.save-server(root.new-server); }
+                                            }
+                                            AppButton {
+                                                text: "删除选中地址";
+                                                enabled: root.server != "";
+                                                clicked => { root.remove-server(root.server); }
+                                            }
+                                        }
+                                    }
+                                }
+                                HorizontalBox {
+                                    spacing: 8px;
+                                    Text {
+                                        text: "Token";
+                                        width: 52px;
+                                        color: #1f2937;
+                                        font-size: 13px;
+                                        vertical-alignment: center;
+                                    }
+                                    AppLineEdit {
+                                        text <=> root.token;
+                                        input-type: password;
+                                        placeholder-text: "LM_X_TOKEN（可选）";
+                                    }
+                                }
+                                HorizontalBox {
+                                    spacing: 8px;
+                                    Text {
+                                        text: "部署包";
+                                        width: 52px;
+                                        color: #1f2937;
+                                        font-size: 13px;
+                                        vertical-alignment: center;
+                                    }
+                                    AppSelect {
+                                        model: root.package-options;
+                                        current-value <=> root.package;
+                                        placeholder: "选择部署包";
+                                    }
+                                }
+                                if root.package-options.length == 0: Text {
+                                    text: "lm_packet 下未找到 .tar.gz 包，请先执行打包。";
+                                    color: #991b1b;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        if root.active-command == 1: Rectangle {
+                            background: #f8fafc;
+                            border-color: #e2e8f0;
+                            border-width: 1px;
+                            border-radius: 8px;
+                            VerticalBox {
+                                padding: 8px;
+                                spacing: 6px;
+                                HorizontalBox {
+                                    spacing: 8px;
+                                    Text {
+                                        text: "最新部署包";
+                                        width: 78px;
+                                        color: #475569;
+                                        font-size: 13px;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: root.latest-package == "" ? "暂无部署包" : root.latest-package;
+                                        color: #111827;
+                                        font-size: 13px;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+                                    if root.is-windows: AppButton {
+                                        text: "打开";
+                                        primary: true;
+                                        enabled: root.latest-package != "";
+                                        clicked => { root.open-package(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalBox {
+                            spacing: 8px;
+                            AppButton {
+                                text: root.active-running ? "● 执行中..." : root.active-action-label;
+                                primary: true;
+                                enabled: !root.active-running && (root.active-command != 3 || root.package != "");
+                                clicked => { root.run-command(root.active-command); }
+                            }
+                            AppButton {
+                                text: "停止当前指令";
+                                primary: true;
+                                enabled: root.active-running;
+                                clicked => { root.stop-command(); }
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+                            AppButton {
+                                text: root.follow-output ? "自动跟随：开" : "自动跟随：关";
+                                primary: root.follow-output;
+                                clicked => {
+                                    root.follow-output = !root.follow-output;
+                                }
+                            }
+                        }
+
+                        HorizontalBox {
+                            spacing: 6px;
+                            Text {
+                                text: "状态：";
+                                color: #475569;
+                                font-size: 12px;
+                            }
+                            Text {
+                                text: root.active-status;
+                                color: #111827;
+                                font-size: 12px;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                        }
+
+                        Rectangle {
+                            vertical-stretch: 1;
+                            background: #ffffff;
+                            border-color: #94a3b8;
+                            border-width: 1px;
+                            border-radius: 10px;
+                            OutputScrollView {
+                                vertical-stretch: 1;
+                                follow-output <=> root.follow-output;
+                                mouse-drag-pan-enabled: true;
+                                VerticalBox {
+                                    width: parent.width;
+                                    StyledText {
+                                        text: root.styled-output;
+                                        width: parent.width;
+                                        vertical-alignment: top;
+                                        default-color: #111827;
+                                        link-color: #1d4ed8;
+                                        default-font-family: "Consolas";
+                                        default-font-size: 14px;
+                                        link-clicked(link) => { root.open-link(link); }
+                                    }
+                                }
+                            }
+                            if root.output == "": Text {
+                                text: "当前指令暂无日志，点击上方按钮开始执行。";
+                                color: #64748b;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                                width: parent.width - 40px;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+struct CommandState {
+  status: String,
+  output: String,
+  running: bool,
+  output_receiver: Option<mpsc::Receiver<String>>,
+  cancel: Option<watch::Sender<bool>>,
+}
+
+impl Default for CommandState {
+  fn default() -> Self {
+    Self {
+      status: "尚未执行".to_string(),
+      output: String::new(),
+      running: false,
+      output_receiver: None,
+      cancel: None,
+    }
+  }
+}
+
+struct UiState {
+  active_command: GuiCommand,
+  commands: Vec<CommandState>,
+}
+
+impl UiState {
+  fn new() -> Self {
+    Self {
+      active_command: GuiCommand::Start,
+      commands: GUI_COMMANDS
+        .iter()
+        .map(|_| CommandState::default())
+        .collect(),
+    }
+  }
+
+  fn active_state(&self) -> &CommandState {
+    &self.commands[self.active_command.index()]
+  }
+}
+
+struct CommandFinished {
+  command: GuiCommand,
+  status: String,
+  refresh_packages: bool,
+}
+
+pub fn run() -> MyResult<()> {
+  let (packages, selected_package) = load_deployment_packages()?;
+  let servers = load_server_addresses()?;
+  let ui = MainWindow::new().map_err(|error| MyError::Msg(error.to_string()))?;
+  ui.set_package_options(string_model(packages));
+  ui.set_latest_package(selected_package.clone().into());
+  ui.set_package(selected_package.into());
+  ui.set_is_windows(cfg!(windows));
+  ui.set_server_options(string_model(servers.clone()));
+  ui.set_server(servers.first().cloned().unwrap_or_default().into());
+  let state = Arc::new(Mutex::new(UiState::new()));
+  let (finished_sender, finished_receiver) = mpsc::channel::<CommandFinished>();
+  {
+    let guard = state
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    sync_command_list(&ui, &guard);
+    render_active_command(&ui, &guard);
+  }
+
+  let timer = Timer::default();
+  timer.start(TimerMode::Repeated, Duration::from_millis(100), {
+    let ui_weak = ui.as_weak();
+    let state = state.clone();
+    move || {
+      let Some(ui) = ui_weak.upgrade() else {
+        return;
+      };
+      let mut guard = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let active_index = guard.active_command.index();
+      let mut list_changed = false;
+      let mut active_changed = false;
+
+      for (index, command_state) in guard.commands.iter_mut().enumerate() {
+        let mut received = String::new();
+        if let Some(receiver) = command_state.output_receiver.as_ref() {
+          for message in receiver.try_iter() {
+            received.push_str(&message);
+          }
+        }
+        if !received.is_empty() {
+          command_state.output.push_str(&received);
+          if active_index == index {
+            active_changed = true;
+          }
+        }
+      }
+
+      let mut latest_status = None;
+      for finished in finished_receiver.try_iter() {
+        let refresh = if finished.refresh_packages {
+          Some(load_deployment_packages())
+        } else {
+          None
+        };
+        let mut status = finished.status;
+        if let Some(Err(error)) = &refresh {
+          status = format!("{status}；部署包列表刷新失败：{error}");
+        }
+        if let Some(Ok((packages, selected_package))) = refresh {
+          ui.set_package_options(string_model(packages));
+          ui.set_latest_package(selected_package.clone().into());
+          ui.set_package(selected_package.into());
+        }
+        let index = finished.command.index();
+        let command_state = &mut guard.commands[index];
+        command_state.running = false;
+        command_state.cancel = None;
+        command_state.output_receiver = None;
+        command_state.status = status.clone();
+        command_state.output.push_str(&format!("\n{status}\n"));
+        list_changed = true;
+        if guard.active_command == finished.command {
+          active_changed = true;
+        }
+        latest_status = Some(status);
+      }
+
+      if list_changed {
+        sync_command_list(&ui, &guard);
+        if let Some(status) = latest_status {
+          ui.set_status(status.into());
+        }
+      }
+      if active_changed {
+        render_active_command(&ui, &guard);
+      }
+    }
+  });
+
+  ui.on_select_command({
+    let ui_weak = ui.as_weak();
+    let state = state.clone();
+    move |index| {
+      let Some(ui) = ui_weak.upgrade() else {
+        return;
+      };
+      let Ok(index) = usize::try_from(index) else {
+        return;
+      };
+      let Some(command) = GuiCommand::from_index(index) else {
+        return;
+      };
+      let mut guard = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      guard.active_command = command;
+      render_active_command(&ui, &guard);
+    }
+  });
+
+  ui.on_run_command({
+    let ui_weak = ui.as_weak();
+    let state = state.clone();
+    let finished_sender = finished_sender.clone();
+    move |index| {
+      let Some(ui) = ui_weak.upgrade() else {
+        return;
+      };
+      let Ok(index) = usize::try_from(index) else {
+        return;
+      };
+      let Some(command) = GuiCommand::from_index(index) else {
+        return;
+      };
+      {
+        let guard = state
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.commands[command.index()].running {
+          ui.set_status(format!("{} 正在执行中，请等待完成或先停止。", command.title()).into());
+          return;
+        }
+      }
+      let (sub_command, _) = match command_for_action(
+        command.action(),
+        &ui.get_server(),
+        &ui.get_token(),
+        &ui.get_package(),
+      ) {
+        Ok(command) => command,
+        Err(message) => {
+          ui.set_status(message.into());
+          return;
+        }
+      };
+
+      let (output_sender, output_receiver) = mpsc::channel();
+      let context_id = create_command_context(Some(output_sender));
+      let (cancel_sender, mut cancel_receiver) = watch::channel(false);
+      let title = command.title();
+      {
+        let mut guard = state
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let command_state = &mut guard.commands[command.index()];
+        command_state.status = "执行中".to_string();
+        command_state.running = true;
+        command_state.output = format!("开始执行：{title}\n");
+        command_state.output_receiver = Some(output_receiver);
+        command_state.cancel = Some(cancel_sender);
+        guard.active_command = command;
+      }
+
+      ui.set_follow_output(true);
+      {
+        let guard = state
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sync_command_list(&ui, &guard);
+        render_active_command(&ui, &guard);
+      }
+      ui.set_status(format!("执行中：{title}").into());
+
+      let finished_sender = finished_sender.clone();
+      let spawn_result = thread::Builder::new()
+        .name(format!("lm_x-task-{}", command.action()))
+        .spawn(move || {
+          let _context_guard = enter_command_context(context_id);
+          let result = Builder::new_multi_thread()
+            .on_thread_start(command_context_thread_init(context_id))
+            .enable_all()
+            .build()
+            .map_err(MyError::from)
+            .and_then(|runtime| {
+              runtime.block_on(async {
+                let task = do_handle(&sub_command);
+                tokio::pin!(task);
+                tokio::select! {
+                  result = &mut task => result,
+                  changed = cancel_receiver.changed() => {
+                    if changed.is_err() || !*cancel_receiver.borrow() {
+                      return Err(MyError::Msg("停止信号异常关闭".to_string()));
+                    }
+                    stop_task_commands(context_id).await?;
+                    Err(MyError::Msg(STOPPED_BY_USER.to_string()))
+                  }
+                }
+              })
+            });
+          remove_command_context(context_id);
+          let status = match result {
+            Ok(()) => "已完成".to_string(),
+            Err(error) if error.to_string() == STOPPED_BY_USER => "已停止".to_string(),
+            Err(error) => format!("执行失败：{error}"),
+          };
+          let refresh_packages = command == GuiCommand::Build;
+          let _ = finished_sender.send(CommandFinished {
+            command,
+            status,
+            refresh_packages,
+          });
+        });
+
+      if let Err(error) = spawn_result {
+        remove_command_context(context_id);
+        let mut guard = state
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let command_state = &mut guard.commands[command.index()];
+        let status = format!("无法启动任务线程：{error}");
+        command_state.running = false;
+        command_state.cancel = None;
+        command_state.output_receiver = None;
+        command_state.status = status.clone();
+        command_state.output.push_str(&format!("\n{status}\n"));
+        sync_command_list(&ui, &guard);
+        render_active_command(&ui, &guard);
+        ui.set_status(status.into());
+      }
+    }
+  });
+
+  ui.on_stop_command({
+    let ui_weak = ui.as_weak();
+    let state = state.clone();
+    move || {
+      let Some(ui) = ui_weak.upgrade() else {
+        return;
+      };
+      let mut guard = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let command = guard.active_command;
+      let index = command.index();
+      let title = command.title();
+      let command_state = &mut guard.commands[index];
+      if command_state.running
+        && let Some(cancel) = command_state.cancel.as_ref()
+        && cancel.send(true).is_ok()
+      {
+        command_state.status = "正在停止…".to_string();
+        command_state
+          .output
+          .push_str("收到停止请求，正在结束当前任务\n");
+        sync_command_list(&ui, &guard);
+        render_active_command(&ui, &guard);
+        ui.set_status(format!("正在停止：{title}").into());
+      }
+    }
+  });
+
+  ui.on_save_server({
+    let ui_weak = ui.as_weak();
+    move |address| {
+      let Some(ui) = ui_weak.upgrade() else {
+        return;
+      };
+      let address = address.to_string().trim().to_string();
+      match save_server_address(&address) {
+        Ok(servers) => {
+          ui.set_server_options(string_model(servers));
+          ui.set_server(address.clone().into());
+          ui.set_new_server("".into());
+          ui.set_show_server_manager(false);
+          ui.set_status(format!("已保存服务地址：{address}").into());
+        }
+        Err(error) => {
+          ui.set_status(format!("保存服务地址失败：{error}").into());
+        }
+      }
+    }
+  });
+
+  ui.on_remove_server({
+    let ui_weak = ui.as_weak();
+    move |address| {
+      let Some(ui) = ui_weak.upgrade() else {
+        return;
+      };
+      let address = address.to_string();
+      match remove_server_address(&address) {
+        Ok(servers) => {
+          ui.set_server_options(string_model(servers.clone()));
+          ui.set_server(servers.first().cloned().unwrap_or_default().into());
+          ui.set_status(format!("已删除服务地址：{address}").into());
+        }
+        Err(error) => {
+          ui.set_status(format!("删除服务地址失败：{error}").into());
+        }
+      }
+    }
+  });
+
+  ui.on_open_link({
+    let ui_weak = ui.as_weak();
+    let state = state.clone();
+    move |link| {
+      let link = link.to_string();
+      if !link.starts_with("http://") && !link.starts_with("https://") {
+        if let Some(ui) = ui_weak.upgrade() {
+          ui.set_status("仅支持打开 http:// 或 https:// 链接。".into());
+        }
+        return;
+      }
+
+      let worker_ui_weak = ui_weak.clone();
+      let worker_state = state.clone();
+      if let Err(error) = thread::Builder::new()
+        .name("lm_x-open-link".to_string())
+        .spawn(move || {
+          let message = match webbrowser::open(&link) {
+            Ok(()) => format!("已在浏览器中打开：{link}"),
+            Err(error) => format!("打开链接失败：{error}"),
+          };
+          if let Err(error) = worker_ui_weak.upgrade_in_event_loop(move |ui| {
+            ui.set_status(message.clone().into());
+            let mut guard = worker_state
+              .lock()
+              .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let index = guard.active_command.index();
+            guard.commands[index]
+              .output
+              .push_str(&format!("\n{message}\n"));
+            render_active_command(&ui, &guard);
+          }) {
+            eprintln!("更新 Slint 界面状态失败：{error}");
+          }
+        })
+        && let Some(ui) = ui_weak.upgrade()
+      {
+        ui.set_status(format!("无法启动浏览器线程：{error}").into());
+      }
+    }
+  });
+
+  ui.on_open_package({
+    let ui_weak = ui.as_weak();
+    move || {
+      let Some(ui) = ui_weak.upgrade() else {
+        return;
+      };
+      let package = ui.get_latest_package().to_string();
+      match open_package_in_explorer(&package) {
+        Ok(()) => ui.set_status(format!("已在资源管理器中打开部署包：{package}").into()),
+        Err(error) => ui.set_status(format!("打开部署包失败：{error}").into()),
+      }
+    }
+  });
+
+  let result = ui.run().map_err(|error| MyError::Msg(error.to_string()));
+  timer.stop();
+  {
+    let guard = state
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for command_state in &guard.commands {
+      if let Some(cancel) = command_state.cancel.as_ref() {
+        let _ = cancel.send(true);
+      }
+    }
+  }
+  result?;
+  Ok(())
+}
+
+fn sync_command_list(ui: &MainWindow, state: &UiState) {
+  let entries = GUI_COMMANDS
+    .iter()
+    .enumerate()
+    .map(|(index, command)| {
+      let command_state = &state.commands[index];
+      CommandEntry {
+        id: index as i32,
+        title: command.title().into(),
+        status: command_state.status.clone().into(),
+        running: command_state.running,
+      }
+    })
+    .collect::<Vec<_>>();
+  ui.set_commands(slint::ModelRc::new(slint::VecModel::from(entries)));
+}
+
+fn render_active_command(ui: &MainWindow, state: &UiState) {
+  let command = state.active_command;
+  let command_state = state.active_state();
+  ui.set_active_command(command.index() as i32);
+  ui.set_active_title(command.title().into());
+  ui.set_active_description(command.description().into());
+  ui.set_active_action_label(command.action_label().into());
+  ui.set_active_running(command_state.running);
+  ui.set_active_status(command_state.status.clone().into());
+  update_display_output(ui, command_state.output.clone());
+}
+
+fn string_model(values: Vec<String>) -> slint::ModelRc<slint::SharedString> {
+  let values = values
+    .into_iter()
+    .map(slint::SharedString::from)
+    .collect::<Vec<_>>();
+  slint::ModelRc::new(slint::VecModel::from(values))
+}
+
+fn load_deployment_packages() -> MyResult<(Vec<String>, String)> {
+  let directory = std::path::Path::new(PACK_DIR);
+  let entries = match std::fs::read_dir(directory) {
+    Ok(entries) => entries,
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+      return Ok((Vec::new(), String::new()));
+    }
+    Err(error) => return Err(error.into()),
+  };
+
+  let mut packages = Vec::new();
+  for entry in entries {
+    let entry = entry?;
+    if entry.file_type()?.is_file() {
+      let name = entry.file_name().to_string_lossy().into_owned();
+      if name.ends_with(".tar.gz") {
+        packages.push(name);
+      }
+    }
+  }
+  packages.sort();
+
+  let latest = match std::fs::read_to_string(directory.join(LATEST_PACK)) {
+    Ok(latest) => latest.trim().to_string(),
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+    Err(error) => return Err(error.into()),
+  };
+  let selected = select_latest_package(&packages, &latest);
+
+  Ok((packages, selected))
+}
+
+fn load_server_addresses() -> MyResult<Vec<String>> {
+  read_server_addresses(&std::path::Path::new(PACK_DIR).join("server"))
+}
+
+fn read_server_addresses(path: &std::path::Path) -> MyResult<Vec<String>> {
+  let contents = match std::fs::read_to_string(path) {
+    Ok(contents) => contents,
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+      return Ok(
+        DEFAULT_SERVER_ADDRESSES
+          .iter()
+          .map(|address| (*address).to_string())
+          .collect(),
+      );
+    }
+    Err(error) => return Err(error.into()),
+  };
+
+  Ok(parse_server_addresses(&contents))
+}
+
+fn parse_server_addresses(contents: &str) -> Vec<String> {
+  let mut addresses = Vec::new();
+  for address in contents
+    .lines()
+    .map(str::trim)
+    .filter(|line| !line.is_empty())
+  {
+    if !addresses.iter().any(|existing| existing == address) {
+      addresses.push(address.to_string());
+    }
+  }
+  addresses
+}
+
+fn select_latest_package(packages: &[String], latest: &str) -> String {
+  packages
+    .iter()
+    .find(|package| package.as_str() == latest)
+    .cloned()
+    .unwrap_or_default()
+}
+
+fn save_server_address(address: &str) -> MyResult<Vec<String>> {
+  let path = std::path::Path::new(PACK_DIR).join("server");
+  save_server_address_to(&path, address)
+}
+
+fn save_server_address_to(path: &std::path::Path, address: &str) -> MyResult<Vec<String>> {
+  let address = address.trim();
+  if address.is_empty() {
+    return Err("服务器地址不能为空".into());
+  }
+
+  let mut addresses = read_server_addresses(path)?;
+  if !addresses.iter().any(|existing| existing == address) {
+    addresses.push(address.to_string());
+  }
+  write_server_addresses(path, &addresses)?;
+  Ok(addresses)
+}
+
+fn remove_server_address(address: &str) -> MyResult<Vec<String>> {
+  let path = std::path::Path::new(PACK_DIR).join("server");
+  remove_server_address_from(&path, address)
+}
+
+fn remove_server_address_from(path: &std::path::Path, address: &str) -> MyResult<Vec<String>> {
+  let address = address.trim();
+  if address.is_empty() {
+    return Err("请选择要删除的部署服务地址".into());
+  }
+
+  let mut addresses = read_server_addresses(path)?;
+  let previous_len = addresses.len();
+  addresses.retain(|existing| existing != address);
+  if addresses.len() == previous_len {
+    return Err(format!("未找到要删除的部署服务地址：{address}").into());
+  }
+
+  write_server_addresses(path, &addresses)?;
+  Ok(addresses)
+}
+
+fn write_server_addresses(path: &std::path::Path, addresses: &[String]) -> MyResult<()> {
+  if let Some(parent) = path.parent() {
+    std::fs::create_dir_all(parent)?;
+  }
+  let contents = if addresses.is_empty() {
+    String::new()
+  } else {
+    format!("{}\n", addresses.join("\n"))
+  };
+  std::fs::write(path, contents)?;
+  Ok(())
+}
+
+fn command_for_action(
+  action: &str,
+  server: &str,
+  token: &str,
+  package: &str,
+) -> Result<(SubCmd, &'static str), String> {
+  match action {
+    "start" => Ok((SubCmd::Start, "启动开发服务")),
+    "build" => Ok((SubCmd::Build, "打包")),
+    "install" => Ok((SubCmd::Install, "安装依赖")),
+    "upload" => {
+      let package = package.trim();
+      if package.is_empty() {
+        return Err("请先选择要上传的部署包文件。".to_string());
+      }
+      let server = match server.trim() {
+        "" => "http://127.0.0.1:9527",
+        server => server,
+      };
+      Ok((
+        SubCmd::Upload(UploadArgs {
+          server: Some(server.to_string()),
+          token: (!token.trim().is_empty()).then(|| token.trim().to_string()),
+          package: Some(package.to_string()),
+          latest: false,
+        }),
+        "上传部署包",
+      ))
+    }
+    "libdev" => Ok((SubCmd::LibDev, "库开发准备")),
+    _ => Err("不支持的指令。".to_string()),
+  }
+}
+
+fn open_package_in_explorer(package: &str) -> MyResult<()> {
+  let package = package.trim();
+  if package.is_empty() {
+    return Err("暂无可打开的部署包，请先执行打包。".into());
+  }
+  #[cfg(windows)]
+  {
+    let path = std::env::current_dir()?.join(PACK_DIR).join(package);
+    if !path.is_file() {
+      return Err(format!("未找到部署包：{}", path.display()).into());
+    }
+    std::process::Command::new("explorer")
+      .arg("/select,")
+      .arg(&path)
+      .spawn()?;
+    Ok(())
+  }
+  #[cfg(not(windows))]
+  {
+    let _ = package;
+    Err("仅 Windows 支持调用 explorer 打开部署包".into())
+  }
+}
+
+fn linkify_output(output: &str) -> String {
+  let output = strip_ansi_escape_sequences(output);
+  let mut result = String::with_capacity(output.len());
+  let mut remaining = output.as_str();
+
+  while let Some((start, prefix)) = ["https://", "http://"]
+    .into_iter()
+    .filter_map(|prefix| remaining.find(prefix).map(|start| (start, prefix)))
+    .min_by_key(|(start, _)| *start)
+  {
+    result.push_str(&escape_markdown(&remaining[..start]));
+    let after_prefix = &remaining[start..];
+    let end = after_prefix
+      .find(|character: char| {
+        character.is_whitespace() || matches!(character, '<' | '>' | '"' | '\'' | '`')
+      })
+      .unwrap_or(after_prefix.len());
+    let mut url_end = end;
+    while url_end > prefix.len()
+      && matches!(
+        after_prefix.as_bytes()[url_end - 1],
+        b'.' | b',' | b';' | b'!'
+      )
+    {
+      url_end -= 1;
+    }
+
+    if url_end == prefix.len() {
+      result.push_str(&escape_markdown(prefix));
+      remaining = &after_prefix[prefix.len()..];
+      continue;
+    }
+
+    result.push('<');
+    result.push_str(&after_prefix[..url_end]);
+    result.push('>');
+    remaining = &after_prefix[url_end..];
+  }
+
+  result.push_str(&escape_markdown(remaining));
+  result
+}
+
+fn strip_ansi_escape_sequences(text: &str) -> String {
+  let mut output = String::with_capacity(text.len());
+  let mut characters = text.chars().peekable();
+
+  while let Some(character) = characters.next() {
+    if character != '\x1b' {
+      output.push(character);
+      continue;
+    }
+
+    match characters.next() {
+      Some('[') => {
+        for character in characters.by_ref() {
+          if ('@'..='~').contains(&character) {
+            break;
+          }
+        }
+      }
+      Some(']') => {
+        while let Some(character) = characters.next() {
+          if character == '\x07' {
+            break;
+          }
+          if character == '\x1b' && characters.next_if_eq(&'\\').is_some() {
+            break;
+          }
+        }
+      }
+      Some('(' | ')') => {
+        characters.next();
+      }
+      Some(_) | None => {}
+    }
+  }
+
+  output
+}
+
+fn update_display_output(ui: &MainWindow, output: String) {
+  ui.set_output(output.clone().into());
+  match slint::StyledText::from_markdown(&linkify_output(&output)) {
+    Ok(styled_output) => ui.set_styled_output(styled_output),
+    Err(error) => {
+      ui.set_styled_output(slint::StyledText::from_plain_text(&output));
+      ui.set_status(format!("日志格式化失败：{error}").into());
+    }
+  }
+}
+
+fn escape_markdown(text: &str) -> String {
+  let mut escaped = String::with_capacity(text.len());
+  for character in text.chars() {
+    match character {
+      '&' => escaped.push_str("&amp;"),
+      '<' => escaped.push_str("&lt;"),
+      '>' => escaped.push_str("&gt;"),
+      '\\' | '`' | '*' | '_' | '{' | '}' | '[' | ']' | '(' | ')' | '#' | '+' | '-' | '.' | '!'
+      | '|' => {
+        escaped.push('\\');
+        escaped.push(character);
+      }
+      _ => escaped.push(character),
+    }
+  }
+  escaped
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{
+    DEFAULT_SERVER_ADDRESSES, GUI_COMMANDS, GuiCommand, command_for_action, linkify_output,
+    open_package_in_explorer, parse_server_addresses, read_server_addresses,
+    remove_server_address_from, save_server_address_to, select_latest_package,
+  };
+  use crate::client::argment::{SubCmd, UploadArgs};
+
+  #[test]
+  fn gui_commands_include_libdev_without_serve() {
+    let actions = GUI_COMMANDS
+      .iter()
+      .map(|command| command.action())
+      .collect::<Vec<_>>();
+    assert!(actions.contains(&"libdev"));
+    assert!(!actions.contains(&"doctor"));
+    assert!(!actions.contains(&"doctor_rm"));
+    assert!(!actions.contains(&"serve"));
+    for (index, command) in GUI_COMMANDS.iter().enumerate() {
+      assert_eq!(GuiCommand::from_index(index), Some(*command));
+      assert_eq!(command.index(), index);
+    }
+  }
+
+  #[test]
+  fn libdev_action_is_supported_and_serve_is_removed() {
+    let (command, label) = command_for_action("libdev", "", "", "").unwrap();
+    assert!(matches!(command, SubCmd::LibDev));
+    assert_eq!(label, "库开发准备");
+    assert!(command_for_action("serve", "", "", "").is_err());
+    assert!(command_for_action("doctor", "", "", "").is_err());
+    assert!(command_for_action("doctor_rm", "", "", "").is_err());
+  }
+
+  #[test]
+  fn opening_missing_package_returns_error() {
+    assert!(open_package_in_explorer("  ").is_err());
+    assert!(open_package_in_explorer("not-exist-lm-x-package.tar.gz").is_err());
+  }
+
+  #[test]
+  fn upload_action_uses_gui_values_without_interactive_prompts() {
+    let (command, _) = command_for_action(
+      "upload",
+      " http://localhost:9527/ ",
+      " secret ",
+      " lm_packet/app.tar.gz ",
+    )
+    .unwrap();
+
+    assert!(matches!(
+      command,
+      SubCmd::Upload(UploadArgs {
+        server: Some(server),
+        token: Some(token),
+        package: Some(package),
+        latest: false,
+      }) if server == "http://localhost:9527/" && token == "secret" && package == "lm_packet/app.tar.gz"
+    ));
+  }
+
+  #[test]
+  fn upload_action_requires_package_and_rejects_unknown_actions() {
+    assert!(command_for_action("upload", "", "", "  ").is_err());
+    assert!(command_for_action("unknown", "", "", "").is_err());
+
+    let (command, _) = command_for_action("upload", "", "", "app.tar.gz").unwrap();
+    assert!(matches!(
+      command,
+      SubCmd::Upload(UploadArgs {
+        server: Some(server),
+        token: None,
+        package: Some(package),
+        latest: false,
+      }) if server == "http://127.0.0.1:9527" && package == "app.tar.gz"
+    ));
+  }
+
+  #[test]
+  fn deployment_package_defaults_to_the_latest_filename() {
+    let packages = vec!["older.tar.gz".to_string(), "newer.tar.gz".to_string()];
+
+    assert_eq!(
+      select_latest_package(&packages, "newer.tar.gz"),
+      "newer.tar.gz"
+    );
+    assert!(select_latest_package(&packages, "missing.tar.gz").is_empty());
+  }
+
+  #[test]
+  fn server_addresses_are_trimmed_and_saved_as_lines() {
+    assert_eq!(
+      parse_server_addresses(" http://first:9527 \n\nhttp://second:9527\nhttp://first:9527\n"),
+      ["http://first:9527", "http://second:9527"]
+    );
+
+    let unique = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .unwrap()
+      .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+      "lm_x_server_options_{}_{}",
+      std::process::id(),
+      unique
+    ));
+    let path = directory.join("server");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(&path, "http://existing:9527\n").unwrap();
+
+    let saved = save_server_address_to(&path, " https://deploy.example:9527 ").unwrap();
+    assert_eq!(
+      saved,
+      ["http://existing:9527", "https://deploy.example:9527"]
+    );
+    assert_eq!(
+      read_server_addresses(&path).unwrap(),
+      ["http://existing:9527", "https://deploy.example:9527"]
+    );
+    assert_eq!(
+      save_server_address_to(&path, "https://deploy.example:9527").unwrap(),
+      ["http://existing:9527", "https://deploy.example:9527"]
+    );
+
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(directory).unwrap();
+  }
+
+  #[test]
+  fn missing_server_file_uses_defaults_and_deletion_persists() {
+    let unique = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .unwrap()
+      .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+      "lm_x_server_defaults_{}_{}",
+      std::process::id(),
+      unique
+    ));
+    let path = directory.join("server");
+    let defaults = DEFAULT_SERVER_ADDRESSES
+      .iter()
+      .map(|address| (*address).to_string())
+      .collect::<Vec<_>>();
+
+    assert_eq!(read_server_addresses(&path).unwrap(), defaults);
+    let remaining = remove_server_address_from(&path, DEFAULT_SERVER_ADDRESSES[0]).unwrap();
+    assert_eq!(remaining, [DEFAULT_SERVER_ADDRESSES[1]]);
+    assert_eq!(read_server_addresses(&path).unwrap(), remaining);
+
+    let remaining = remove_server_address_from(&path, DEFAULT_SERVER_ADDRESSES[1]).unwrap();
+    assert!(remaining.is_empty());
+    assert!(read_server_addresses(&path).unwrap().is_empty());
+
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(directory).unwrap();
+  }
+
+  #[test]
+  fn output_links_are_clickable_and_other_markup_is_escaped() {
+    let markdown = linkify_output("Visit https://example.com/page. <script>alert(1)</script>");
+    assert_eq!(
+      markdown,
+      "Visit <https://example.com/page>\\. &lt;script&gt;alert\\(1\\)&lt;/script&gt;"
+    );
+    assert!(
+      slint::StyledText::from_markdown(&markdown).is_ok(),
+      "generated clickable-link markup should parse"
+    );
+    assert_eq!(
+      linkify_output("javascript://example.com"),
+      "javascript://example\\.com"
+    );
+    assert_eq!(
+      linkify_output("http://example.com and https://example.org"),
+      "<http://example.com> and <https://example.org>"
+    );
+
+    let terminal_link = "\u{1b}[36m<http://192.168.14:8080/ \u{1b}[39m>";
+    let styled = slint::StyledText::from_markdown(&linkify_output(terminal_link)).unwrap();
+    let styled_debug = format!("{styled:?}");
+    assert!(
+      styled_debug.contains("links: [(") && styled_debug.contains("http://192.168.14:8080/"),
+      "terminal-colored URL should remain a styled link"
+    );
+  }
+}

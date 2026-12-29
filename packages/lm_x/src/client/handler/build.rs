@@ -2,8 +2,8 @@ use std::path::Path;
 use tokio::{fs, time::Instant};
 
 use crate::util::{
-  CONFIG_FILE, LATEST_PACK, MyResult, PACK_DIR, format_date_time_underscore, mov_public_items,
-  pre_work, run_command_spawn, run_command_spawn_envs,
+  CONFIG_FILE, LATEST_PACK, MyResult, PACK_DIR, command_output, format_date_time_underscore,
+  mov_public_items, pre_work, run_command_spawn, run_command_spawn_envs,
 };
 
 pub async fn do_build() -> MyResult<()> {
@@ -25,7 +25,7 @@ pub async fn do_build() -> MyResult<()> {
 
   compress_dist(&Path::new(PACK_DIR).join(&gz_path)).await?;
   fs::write(Path::new(PACK_DIR).join(LATEST_PACK), gz_path).await?;
-  println!("操作成功！耗时 {:?}", start.elapsed());
+  command_output(format!("操作成功！耗时 {:?}", start.elapsed()));
 
   Ok(())
 }

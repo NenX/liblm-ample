@@ -24,6 +24,11 @@ pub async fn prompt() -> napi::Result<()> {
     .map_err(|e| napi::Error::from_reason(e.to_string()))
 }
 
+#[napi]
+pub fn gui() -> napi::Result<()> {
+  client::run_gui().map_err(|e| napi::Error::from_reason(e.to_string()))
+}
+
 /// 在服务器启动 HTTP 服务，接收 tar.gz 部署包并解压到配置文件指定的目录。
 ///
 /// - `port`: 监听端口，优先级高于配置文件

@@ -5,7 +5,7 @@ use inquire::Select;
 
 use crate::{
   client::argment::UploadArgs,
-  util::{LATEST_PACK, MyError, MyResult, PACK_DIR, PACK_DIR_ALIAS},
+  util::{LATEST_PACK, MyError, MyResult, PACK_DIR, PACK_DIR_ALIAS, command_output},
 };
 
 /// 上传本地 lm_packet 目录下的 tar.gz 包到部署服务器
@@ -34,12 +34,12 @@ pub async fn do_upload(args: &UploadArgs) -> MyResult<()> {
     request = request.bearer_auth(token);
   }
 
-  println!(
+  command_output(format!(
     "正在上传 {}（{:.2} MB）到 {}",
     file_name,
     size as f64 / 1024.0 / 1024.0,
     url
-  );
+  ));
 
   let response = request
     .send()
@@ -55,14 +55,14 @@ pub async fn do_upload(args: &UploadArgs) -> MyResult<()> {
     return Err(format!("上传失败（HTTP {status}）: {body}").into());
   }
 
-  if let Ok(response) = serde_json::from_str::<serde_json::Value>(&body) {
-    if let Some(message) = response.get("message").and_then(serde_json::Value::as_str) {
-      println!("{message}");
-      return Ok(());
-    }
+  if let Ok(response) = serde_json::from_str::<serde_json::Value>(&body)
+    && let Some(message) = response.get("message").and_then(serde_json::Value::as_str)
+  {
+    command_output(message);
+    return Ok(());
   }
 
-  println!("上传成功: {body}");
+  command_output(format!("上传成功: {body}"));
   Ok(())
 }
 
@@ -152,10 +152,10 @@ async fn select_package(args: &UploadArgs) -> MyResult<PathBuf> {
         .unwrap()
         .to_string_lossy()
         .to_string();
-      println!("使用 latest 指向的包: {latest_name}");
+      command_output(format!("使用 latest 指向的包: {latest_name}"));
       return Ok(latest_path.clone());
     }
-    println!("latest 指向的包不存在，请手动选择要上传的包");
+    command_output("latest 指向的包不存在，请手动选择要上传的包");
   }
 
   let start = latest

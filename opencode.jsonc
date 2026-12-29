@@ -1,0 +1,16 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "permissions": [
+    {
+      "action": "read",
+      "resource": "packages/scripts/*",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "packages/static/*",
+      "effect": "deny"
+    }
+
+  ]
+}

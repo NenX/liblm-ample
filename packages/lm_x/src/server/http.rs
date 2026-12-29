@@ -21,7 +21,7 @@ use tokio::{fs, io::AsyncWriteExt, sync::Mutex};
 
 use crate::{
   server::ServerConfig,
-  util::{MyError, MyResult},
+  util::{MyError, MyResult, command_output},
 };
 
 static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -44,8 +44,8 @@ pub async fn run(config: ServerConfig, port: u16) -> MyResult<()> {
     .with_state(state);
 
   let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
-  println!("部署服务已启动: http://0.0.0.0:{port}/upload");
-  println!("解压目录: 使用包类型作为目录（相对于当前进程目录）");
+  command_output(format!("部署服务已启动: http://0.0.0.0:{port}/upload"));
+  command_output("解压目录: 使用包类型作为目录（相对于当前进程目录）");
 
   axum::serve(listener, app).await?;
   Ok(())
@@ -66,7 +66,7 @@ async fn upload(
   match handle_upload(state, &mut multipart).await {
     Ok(body) => (StatusCode::OK, Json(body)),
     Err(err) => {
-      eprintln!("上传处理失败: {err}");
+      command_output(format!("上传处理失败: {err}"));
       (
         StatusCode::BAD_REQUEST,
         Json(json!({ "ok": false, "error": err.to_string() })),
@@ -115,10 +115,10 @@ async fn handle_upload(state: AppState, multipart: &mut Multipart) -> MyResult<V
 
   let archive_name = archive_file_name(&original_name).to_string();
   let deploy_dir = PathBuf::from(package_type(&archive_name)?);
-  println!(
+  command_output(format!(
     "收到部署包 {original_name}，开始解压到 {}",
     deploy_dir.display()
-  );
+  ));
   let process_result = {
     let _guard = state.deploy_lock.lock().await;
     let temp = temp.clone();
@@ -130,16 +130,22 @@ async fn handle_upload(state: AppState, multipart: &mut Multipart) -> MyResult<V
   let outcome =
     process_result.map_err(|e| MyError::Msg(format!("部署包处理任务执行失败: {e}")))??;
   let message = if outcome.cache_hit && outcome.already_deployed {
-    println!("检测到重复上传的部署包 {original_name}，当前版本已部署，跳过解压");
+    command_output(format!(
+      "检测到重复上传的部署包 {original_name}，当前版本已部署，跳过解压"
+    ));
     "检测到重复上传的包，当前版本已经部署，无需重复解压"
   } else if outcome.cache_hit {
-    println!("检测到重复上传的部署包 {original_name}，使用缓存包解压");
+    command_output(format!(
+      "检测到重复上传的部署包 {original_name}，使用缓存包解压"
+    ));
     "检测到重复上传的包，已使用缓存包完成解压部署"
   } else if outcome.already_deployed {
-    println!("部署包 {original_name} 与当前部署内容相同，跳过解压");
+    command_output(format!(
+      "部署包 {original_name} 与当前部署内容相同，跳过解压"
+    ));
     "该包内容已经部署，无需重复解压"
   } else {
-    println!("部署包 {original_name} 解压完成");
+    command_output(format!("部署包 {original_name} 解压完成"));
     "部署包已解压"
   };
 

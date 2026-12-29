@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use chrono::Local;
 
-use crate::util::{CheckVersion, error::MyResult, run_command, run_command_spawn};
+use crate::util::{CheckVersion, command_output, error::MyResult, run_command, run_command_spawn};
 
 pub const CONFIG_FILE: &str = "node_modules/@lm_fe/scripts/assets/config.js";
 
@@ -98,12 +98,12 @@ pub async fn copy_static() -> MyResult<()> {
   let target_gz = "node_modules/@lm_fe/static/all.tar.gz";
   let a = public_contains_lm_static().await?;
   let b = !std::path::Path::new(target_gz).exists();
-  println!("copy static {a} {b}");
+  command_output(format!("copy static {a} {b}"));
   if a || b {
     return Ok(());
   }
   let cmd = &format!("tar -xzf {} -C public", target_gz);
-  println!("cmd => {cmd}");
+  command_output(format!("cmd => {cmd}"));
   let mut c = run_command_spawn(cmd).await?;
   c.wait().await?;
 

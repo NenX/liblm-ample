@@ -6,7 +6,7 @@ use std::{
 
 use serde::Deserialize;
 
-use crate::util::{MyError, MyResult};
+use crate::util::{MyError, MyResult, command_output};
 
 /// 默认配置文件，读取进程当前目录下的同名文件
 pub const DEFAULT_CONFIG_FILE: &str = "lm_x.config.json";
@@ -51,7 +51,10 @@ impl ServerConfig {
       match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(mut file) => {
           file.write_all(DEFAULT_CONFIG.as_bytes())?;
-          println!("未找到默认配置文件，已创建并使用: {}", path.display());
+          command_output(format!(
+            "未找到默认配置文件，已创建并使用: {}",
+            path.display()
+          ));
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && path.is_file() => {}
         Err(err) => return Err(err.into()),
