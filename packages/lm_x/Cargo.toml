@@ -35,3 +35,7 @@ napi-build = "2"
 [profile.release]
 lto = true
 strip = "symbols"
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+# Enable fontique fontconfig-dlopen so Linux builds do not require libfontconfig1-dev
+fontique = { version = "0.12.0", features = ["fontconfig-dlopen"] }

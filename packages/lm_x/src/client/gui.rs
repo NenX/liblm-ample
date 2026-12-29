@@ -354,6 +354,8 @@ slint::slint! {
         in-out property <string> new-server: "";
         in-out property <bool> is-windows: false;
         in-out property <string> latest-package: "";
+        in-out property <string> current-dir-name: "";
+        in-out property <string> current-dir-path: "";
         in-out property <string> status: "就绪";
         in-out property <[CommandEntry]> commands: [];
         in-out property <string> output: "";
@@ -390,6 +392,46 @@ slint::slint! {
                             text: "指令菜单";
                             font-size: 15px;
                             color: #111827;
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            background: #f8fafc;
+                            border-color: #cbd5e1;
+                            border-width: 1px;
+                            border-radius: 8px;
+                            VerticalBox {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                padding-top: 6px;
+                                padding-bottom: 6px;
+                                spacing: 1px;
+                                Text {
+                                    text: "当前执行目录";
+                                    font-size: 11px;
+                                    color: #64748b;
+                                }
+                                Text {
+                                    text: root.current-dir-name;
+                                    font-size: 13px;
+                                    color: #111827;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                            }
+                            Tooltip {
+                                Rectangle {
+                                    background: #1f2937;
+                                    border-radius: 4px;
+                                    VerticalBox {
+                                        padding: 6px;
+                                        Text {
+                                            text: root.current-dir-path;
+                                            color: #ffffff;
+                                            font-size: 12px;
+                                        }
+                                    }
+                                }
+                            }
                         }
                         ScrollView {
                             vertical-stretch: 1;
@@ -716,6 +758,14 @@ pub fn run() -> MyResult<()> {
   let (packages, selected_package) = load_deployment_packages()?;
   let servers = load_server_addresses()?;
   let ui = MainWindow::new().map_err(|error| MyError::Msg(error.to_string()))?;
+  let current_dir = std::env::current_dir()?;
+  let current_dir_path = current_dir.display().to_string();
+  let current_dir_name = current_dir
+    .file_name()
+    .map(|name| name.to_string_lossy().into_owned())
+    .unwrap_or_else(|| current_dir_path.clone());
+  ui.set_current_dir_name(current_dir_name.into());
+  ui.set_current_dir_path(current_dir_path.into());
   ui.set_package_options(string_model(packages));
   ui.set_latest_package(selected_package.clone().into());
   ui.set_package(selected_package.into());
