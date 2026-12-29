@@ -1,6 +1,6 @@
 {
   "name": "@lm_fe/scripts",
-  "version": "0.2.19",
+  "version": "0.2.20",
   "description": "",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
