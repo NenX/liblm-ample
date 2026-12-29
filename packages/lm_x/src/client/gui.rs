@@ -773,6 +773,7 @@ pub fn run() -> MyResult<()> {
   ui.set_server_options(string_model(servers.clone()));
   ui.set_server(servers.first().cloned().unwrap_or_default().into());
   let state = Arc::new(Mutex::new(UiState::new()));
+  let task_threads = Arc::new(Mutex::new(Vec::<thread::JoinHandle<()>>::new()));
   let (finished_sender, finished_receiver) = mpsc::channel::<CommandFinished>();
   {
     let guard = state
@@ -786,6 +787,7 @@ pub fn run() -> MyResult<()> {
   timer.start(TimerMode::Repeated, Duration::from_millis(100), {
     let ui_weak = ui.as_weak();
     let state = state.clone();
+    let task_threads = task_threads.clone();
     move || {
       let Some(ui) = ui_weak.upgrade() else {
         return;
@@ -851,6 +853,27 @@ pub fn run() -> MyResult<()> {
       if active_changed {
         render_active_command(&ui, &guard);
       }
+
+      let finished_threads = {
+        let mut threads = task_threads
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut finished = Vec::new();
+        let mut index = 0;
+        while index < threads.len() {
+          if threads[index].is_finished() {
+            finished.push(threads.swap_remove(index));
+          } else {
+            index += 1;
+          }
+        }
+        finished
+      };
+      for thread in finished_threads {
+        if thread.join().is_err() {
+          eprintln!("GUI任务线程异常退出");
+        }
+      }
     }
   });
 
@@ -878,6 +901,7 @@ pub fn run() -> MyResult<()> {
   ui.on_run_command({
     let ui_weak = ui.as_weak();
     let state = state.clone();
+    let task_threads = task_threads.clone();
     let finished_sender = finished_sender.clone();
     move |index| {
       let Some(ui) = ui_weak.upgrade() else {
@@ -978,21 +1002,27 @@ pub fn run() -> MyResult<()> {
           });
         });
 
-      if let Err(error) = spawn_result {
-        remove_command_context(context_id);
-        let mut guard = state
+      match spawn_result {
+        Ok(task_thread) => task_threads
           .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let command_state = &mut guard.commands[command.index()];
-        let status = format!("无法启动任务线程：{error}");
-        command_state.running = false;
-        command_state.cancel = None;
-        command_state.output_receiver = None;
-        command_state.status = status.clone();
-        command_state.output.push_str(&format!("\n{status}\n"));
-        sync_command_list(&ui, &guard);
-        render_active_command(&ui, &guard);
-        ui.set_status(status.into());
+          .unwrap_or_else(std::sync::PoisonError::into_inner)
+          .push(task_thread),
+        Err(error) => {
+          remove_command_context(context_id);
+          let mut guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+          let command_state = &mut guard.commands[command.index()];
+          let status = format!("无法启动任务线程：{error}");
+          command_state.running = false;
+          command_state.cancel = None;
+          command_state.output_receiver = None;
+          command_state.status = status.clone();
+          command_state.output.push_str(&format!("\n{status}\n"));
+          sync_command_list(&ui, &guard);
+          render_active_command(&ui, &guard);
+          ui.set_status(status.into());
+        }
       }
     }
   });
@@ -1134,6 +1164,16 @@ pub fn run() -> MyResult<()> {
       if let Some(cancel) = command_state.cancel.as_ref() {
         let _ = cancel.send(true);
       }
+    }
+  }
+  let task_threads = std::mem::take(
+    &mut *task_threads
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner),
+  );
+  for task_thread in task_threads {
+    if task_thread.join().is_err() {
+      eprintln!("GUI任务线程异常退出");
     }
   }
   result?;

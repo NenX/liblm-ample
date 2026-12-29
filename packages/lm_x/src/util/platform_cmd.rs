@@ -24,6 +24,9 @@ static GLOBAL_ACTIVE_PROCESSES: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
 static COMMAND_CONTEXTS: OnceLock<Mutex<HashMap<u64, Arc<CommandContext>>>> = OnceLock::new();
 static NEXT_COMMAND_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 thread_local! {
   static CURRENT_COMMAND_CONTEXT: Cell<Option<u64>> = const { Cell::new(None) };
 }
@@ -192,12 +195,16 @@ pub fn command_output(message: impl Into<String>) {
 
 async fn kill_process(process_id: u32) -> MyResult<()> {
   #[cfg(windows)]
-  let status = Command::new("taskkill")
-    .args(["/PID", &process_id.to_string(), "/T", "/F"])
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null())
-    .status()
-    .await?;
+  let status = {
+    let mut command = Command::new("taskkill");
+    hide_gui_command_window(&mut command);
+    command
+      .args(["/PID", &process_id.to_string(), "/T", "/F"])
+      .stdout(std::process::Stdio::null())
+      .stderr(std::process::Stdio::null())
+      .status()
+      .await?
+  };
 
   #[cfg(unix)]
   let status = Command::new("kill")
@@ -269,6 +276,8 @@ pub fn platform_cmd<S: AsRef<OsStr>>(cmd: S) -> Command {
   if cfg!(target_os = "windows") {
     let mut c = Command::new("cmd");
     c.arg("/C").arg(cmd);
+    #[cfg(windows)]
+    hide_gui_command_window(&mut c);
     c
   } else {
     let mut c = Command::new("sh");
@@ -279,6 +288,14 @@ pub fn platform_cmd<S: AsRef<OsStr>>(cmd: S) -> Command {
       c.as_std_mut().process_group(0);
     }
     c
+  }
+}
+
+#[cfg(windows)]
+fn hide_gui_command_window(command: &mut Command) {
+  if CURRENT_COMMAND_CONTEXT.with(Cell::get).is_some() {
+    use std::os::windows::process::CommandExt;
+    command.as_std_mut().creation_flags(CREATE_NO_WINDOW);
   }
 }
 
