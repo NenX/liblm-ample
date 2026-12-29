@@ -13,8 +13,8 @@ use crate::{
     handle::do_handle,
   },
   util::{
-    LATEST_PACK, MyError, MyResult, PACK_DIR, command_context_thread_init, create_command_context,
-    enter_command_context, remove_command_context, stop_task_commands,
+    LATEST_PACK, MyError, MyResult, PACK_DIR, command_context_thread_init, command_output,
+    create_command_context, enter_command_context, remove_command_context, stop_task_commands,
   },
 };
 
@@ -30,15 +30,13 @@ enum GuiCommand {
   Start,
   Build,
   Install,
-  Upload,
   LibDev,
 }
 
-const GUI_COMMANDS: [GuiCommand; 5] = [
+const GUI_COMMANDS: [GuiCommand; 4] = [
   GuiCommand::Start,
   GuiCommand::Build,
   GuiCommand::Install,
-  GuiCommand::Upload,
   GuiCommand::LibDev,
 ];
 
@@ -59,7 +57,6 @@ impl GuiCommand {
       GuiCommand::Start => "start",
       GuiCommand::Build => "build",
       GuiCommand::Install => "install",
-      GuiCommand::Upload => "upload",
       GuiCommand::LibDev => "libdev",
     }
   }
@@ -69,7 +66,6 @@ impl GuiCommand {
       GuiCommand::Start => "启动开发服务",
       GuiCommand::Build => "打包",
       GuiCommand::Install => "安装依赖",
-      GuiCommand::Upload => "上传部署包",
       GuiCommand::LibDev => "库开发准备",
     }
   }
@@ -77,9 +73,8 @@ impl GuiCommand {
   fn description(self) -> &'static str {
     match self {
       GuiCommand::Start => "启动本地开发服务，实时查看开发运行日志。",
-      GuiCommand::Build => "打包当前项目并生成部署压缩包，完成后自动刷新部署包列表。",
+      GuiCommand::Build => "打包当前项目，可选择在打包完成后自动部署。",
       GuiCommand::Install => "使用 pnpm 安装项目依赖，并同步静态资源与环境脚本。",
-      GuiCommand::Upload => "选择部署服务、Token 与 lm_packet 下的 tar.gz 包上传到部署服务。",
       GuiCommand::LibDev => "准备 liblm 库开发环境，同步工作区配置并初始化依赖。",
     }
   }
@@ -89,7 +84,6 @@ impl GuiCommand {
       GuiCommand::Start => "启动开发服务",
       GuiCommand::Build => "开始打包",
       GuiCommand::Install => "安装依赖",
-      GuiCommand::Upload => "上传部署包",
       GuiCommand::LibDev => "开始准备",
     }
   }
@@ -117,8 +111,8 @@ slint::slint! {
         min-height: 38px;
         border-radius: 8px;
         border-width: focus-scope.has-focus ? 2px : 1px;
-        border-color: focus-scope.has-focus ? #f59e0b : (root.primary ? #1d4ed8 : #64748b);
-        background: !root.enabled ? #e5e7eb : (root.primary ? (pointer-area.pressed ? #1e3a8a : (pointer-area.has-hover ? #1e40af : #1d4ed8)) : (pointer-area.pressed ? #d1d5db : (pointer-area.has-hover ? #e5e7eb : #ffffff)));
+        border-color: focus-scope.has-focus ? #ec4899 : (root.primary ? #7c3aed : #c4b5fd);
+        background: !root.enabled ? #e5e7eb : (root.primary ? (pointer-area.pressed ? #5b21b6 : (pointer-area.has-hover ? #6d28d9 : #7c3aed)) : (pointer-area.pressed ? #ddd6fe : (pointer-area.has-hover ? #f5f3ff : #ffffff)));
         accessible-role: button;
         accessible-enabled: root.enabled;
         accessible-label: root.text;
@@ -131,7 +125,7 @@ slint::slint! {
 
         Text {
             text: root.text;
-            color: !root.enabled ? #4b5563 : (root.primary ? #ffffff : #111827);
+            color: !root.enabled ? #6b7280 : (root.primary ? #ffffff : #4338ca);
             font-size: 14px;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -160,6 +154,55 @@ slint::slint! {
         }
     }
 
+    component AppSwitch inherits Rectangle {
+        in-out property <bool> checked: false;
+        in property <bool> enabled: true;
+        in property <string> text;
+
+        height: 32px;
+        accessible-role: button;
+        accessible-enabled: root.enabled;
+        accessible-label: root.text;
+        accessible-value: root.checked ? "开启" : "关闭";
+        accessible-action-default => {
+            if (root.enabled) {
+                root.checked = !root.checked;
+            }
+        }
+
+        HorizontalBox {
+            spacing: 10px;
+
+            Rectangle {
+                width: 44px;
+                height: 24px;
+                border-radius: 12px;
+                background: root.checked ? #7c3aed : #cbd5e1;
+
+                Rectangle {
+                    x: root.checked ? 22px : 2px;
+                    y: 2px;
+                    width: 20px;
+                    height: 20px;
+                    border-radius: 10px;
+                    background: #ffffff;
+                }
+            }
+            Text {
+                text: root.text;
+                color: root.enabled ? #312e81 : #9ca3af;
+                font-size: 14px;
+                vertical-alignment: center;
+            }
+        }
+
+        TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: pointer;
+            clicked => { root.checked = !root.checked; }
+        }
+    }
+
     component AppLineEdit inherits Rectangle {
         in-out property <string> text;
         in property <string> placeholder-text;
@@ -171,7 +214,7 @@ slint::slint! {
         min-height: 40px;
         border-radius: 6px;
         border-width: 1px;
-        border-color: input.has-focus ? #1d4ed8 : #64748b;
+        border-color: input.has-focus ? #7c3aed : #c4b5fd;
         background: #ffffff;
         clip: true;
         forward-focus: input;
@@ -186,8 +229,8 @@ slint::slint! {
             accessible-role: none;
             text <=> root.text;
             input-type: root.input-type;
-            color: #111827;
-            selection-background-color: #1d4ed8;
+            color: #312e81;
+            selection-background-color: #7c3aed;
             selection-foreground-color: #ffffff;
             font-family: "Segoe UI";
             font-size: 14px;
@@ -199,7 +242,7 @@ slint::slint! {
             width: parent.width - 24px;
             height: parent.height;
             text: root.placeholder-text;
-            color: #64748b;
+            color: #94a3b8;
             font-family: "Segoe UI";
             font-size: 14px;
             vertical-alignment: center;
@@ -228,7 +271,7 @@ slint::slint! {
         if root.expanded: Rectangle {
             height: min(root.model.length * 40px, 200px);
             background: #ffffff;
-            border-color: #64748b;
+            border-color: #c4b5fd;
             border-width: 1px;
             border-radius: 6px;
             ScrollView {
@@ -261,8 +304,8 @@ slint::slint! {
         clip: true;
         border-radius: 8px;
         border-width: 1px;
-        border-color: root.selected ? #1d4ed8 : (root.entry.running ? #d97706 : #cbd5e1);
-        background: root.selected ? #dbeafe : (area.has-hover ? #f1f5f9 : (root.entry.running ? #fff7ed : #ffffff));
+        border-color: root.selected ? #8b5cf6 : (root.entry.running ? #fb923c : #ddd6fe);
+        background: root.selected ? #ede9fe : (area.has-hover ? #f5f3ff : (root.entry.running ? #fff7ed : #ffffff));
 
         area := TouchArea {
             mouse-cursor: pointer;
@@ -280,7 +323,7 @@ slint::slint! {
                 spacing: 6px;
                 Text {
                     text: root.entry.title;
-                    color: #111827;
+                    color: #312e81;
                     font-size: 14px;
                     horizontal-stretch: 1;
                     overflow: elide;
@@ -288,14 +331,14 @@ slint::slint! {
                 }
                 if root.entry.running: Text {
                     text: "●";
-                    color: #d97706;
+                    color: #f97316;
                     font-size: 13px;
                     vertical-alignment: center;
                 }
             }
             Text {
                 text: root.entry.running ? "执行中" : root.entry.status;
-                color: root.entry.running ? #b45309 : #64748b;
+                color: root.entry.running ? #c2410c : #6b7280;
                 font-size: 12px;
                 horizontal-stretch: 1;
                 overflow: elide;
@@ -335,7 +378,7 @@ slint::slint! {
         preferred-height: 700px;
         min-width: 760px;
         min-height: 520px;
-        background: #f8fafc;
+        background: #f5f3ff;
         default-font-family: "Segoe UI";
         default-font-size: 14px;
 
@@ -347,10 +390,9 @@ slint::slint! {
         in-out property <string> active-status: "尚未执行";
         in-out property <string> server: "";
         in-out property <string> token: "";
-        in-out property <string> package: "";
-        in-out property <[string]> package-options: [];
         in-out property <[string]> server-options: [];
         in-out property <bool> show-server-manager: false;
+        in-out property <bool> deploy-after-build: false;
         in-out property <string> new-server: "";
         in-out property <bool> is-windows: false;
         in-out property <string> latest-package: "";
@@ -381,8 +423,8 @@ slint::slint! {
                 Rectangle {
                     width: 236px;
                     vertical-stretch: 1;
-                    background: #e9eef5;
-                    border-color: #cbd5e1;
+                    background: #ede9fe;
+                    border-color: #ddd6fe;
                     border-width: 1px;
                     border-radius: 12px;
                     VerticalBox {
@@ -391,12 +433,12 @@ slint::slint! {
                         Text {
                             text: "指令菜单";
                             font-size: 15px;
-                            color: #111827;
+                            color: #312e81;
                         }
                         Rectangle {
                             horizontal-stretch: 1;
-                            background: #f8fafc;
-                            border-color: #cbd5e1;
+                            background: #faf5ff;
+                            border-color: #ddd6fe;
                             border-width: 1px;
                             border-radius: 8px;
                             VerticalBox {
@@ -408,19 +450,19 @@ slint::slint! {
                                 Text {
                                     text: "当前执行目录";
                                     font-size: 11px;
-                                    color: #64748b;
+                                    color: #7c3aed;
                                 }
                                 Text {
                                     text: root.current-dir-name;
                                     font-size: 13px;
-                                    color: #111827;
+                                    color: #312e81;
                                     horizontal-stretch: 1;
                                     overflow: elide;
                                 }
                             }
                             Tooltip {
                                 Rectangle {
-                                    background: #1f2937;
+                                    background: #312e81;
                                     border-radius: 4px;
                                     VerticalBox {
                                         padding: 6px;
@@ -452,7 +494,7 @@ slint::slint! {
                     horizontal-stretch: 1;
                     vertical-stretch: 1;
                     background: #ffffff;
-                    border-color: #cbd5e1;
+                    border-color: #ddd6fe;
                     border-width: 1px;
                     border-radius: 12px;
                     VerticalBox {
@@ -467,12 +509,12 @@ slint::slint! {
                                 Text {
                                     text: root.active-title;
                                     font-size: 20px;
-                                    color: #111827;
+                                    color: #312e81;
                                     overflow: elide;
                                 }
                                 Text {
                                     text: root.active-description;
-                                    color: #475569;
+                                    color: #6b7280;
                                     font-size: 13px;
                                     wrap: word-wrap;
                                 }
@@ -481,12 +523,12 @@ slint::slint! {
                                 min-width: 100px;
                                 height: 32px;
                                 border-radius: 16px;
-                                background: #fff7ed;
-                                border-color: #d97706;
+                                background: #ffedd5;
+                                border-color: #fdba74;
                                 border-width: 1px;
                                 Text {
                                     text: "● 执行中";
-                                    color: #b45309;
+                                    color: #c2410c;
                                     font-size: 13px;
                                     width: parent.width;
                                     height: parent.height;
@@ -496,131 +538,120 @@ slint::slint! {
                             }
                         }
 
-                        if root.active-command == 3: Rectangle {
-                            background: #f8fafc;
-                            border-color: #e2e8f0;
-                            border-width: 1px;
-                            border-radius: 8px;
-                            VerticalBox {
-                                padding: 8px;
-                                spacing: 6px;
-                                HorizontalBox {
-                                    spacing: 10px;
-                                    AppSelect {
-                                        model: root.server-options;
-                                        current-value <=> root.server;
-                                        placeholder: "选择部署服务地址（必选）";
-                                    }
-                                    AppButton {
-                                        text: root.show-server-manager ? "关闭地址管理" : "管理服务地址";
-                                        primary: root.show-server-manager;
-                                        clicked => { root.show-server-manager = !root.show-server-manager; }
-                                    }
-                                }
-                                if root.show-server-manager: Rectangle {
-                                    background: #eef2f6;
-                                    border-color: #94a3b8;
-                                    border-width: 1px;
-                                    border-radius: 8px;
-                                    VerticalBox {
-                                        padding: 8px;
-                                        spacing: 6px;
-                                        Text {
-                                            text: "地址保存在 lm_packet/server（每行一个地址）";
-                                            color: #1f2937;
-                                            font-size: 12px;
-                                            wrap: word-wrap;
-                                        }
-                                        HorizontalBox {
-                                            spacing: 8px;
-                                            AppLineEdit {
-                                                min-width: 180px;
-                                                text <=> root.new-server;
-                                                placeholder-text: "输入 http://192.168.1.10:9527";
-                                            }
-                                            AppButton {
-                                                text: "保存地址";
-                                                primary: true;
-                                                enabled: root.new-server != "";
-                                                clicked => { root.save-server(root.new-server); }
-                                            }
-                                            AppButton {
-                                                text: "删除选中地址";
-                                                enabled: root.server != "";
-                                                clicked => { root.remove-server(root.server); }
-                                            }
-                                        }
-                                    }
-                                }
-                                HorizontalBox {
-                                    spacing: 8px;
-                                    Text {
-                                        text: "Token";
-                                        width: 52px;
-                                        color: #1f2937;
-                                        font-size: 13px;
-                                        vertical-alignment: center;
-                                    }
-                                    AppLineEdit {
-                                        text <=> root.token;
-                                        input-type: password;
-                                        placeholder-text: "LM_X_TOKEN（可选）";
-                                    }
-                                }
-                                HorizontalBox {
-                                    spacing: 8px;
-                                    Text {
-                                        text: "部署包";
-                                        width: 52px;
-                                        color: #1f2937;
-                                        font-size: 13px;
-                                        vertical-alignment: center;
-                                    }
-                                    AppSelect {
-                                        model: root.package-options;
-                                        current-value <=> root.package;
-                                        placeholder: "选择部署包";
-                                    }
-                                }
-                                if root.package-options.length == 0: Text {
-                                    text: "lm_packet 下未找到 .tar.gz 包，请先执行打包。";
-                                    color: #991b1b;
-                                    font-size: 12px;
-                                    wrap: word-wrap;
-                                }
-                            }
-                        }
+                        if root.active-command == 1: HorizontalBox {
+                            spacing: 8px;
 
-                        if root.active-command == 1: Rectangle {
-                            background: #f8fafc;
-                            border-color: #e2e8f0;
-                            border-width: 1px;
-                            border-radius: 8px;
-                            VerticalBox {
-                                padding: 8px;
-                                spacing: 6px;
-                                HorizontalBox {
-                                    spacing: 8px;
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                background: #faf5ff;
+                                border-color: #ddd6fe;
+                                border-width: 1px;
+                                border-radius: 8px;
+                                VerticalBox {
+                                    padding: 8px;
+                                    spacing: 4px;
                                     Text {
                                         text: "最新部署包";
-                                        width: 78px;
-                                        color: #475569;
-                                        font-size: 13px;
-                                        vertical-alignment: center;
+                                        color: #7c3aed;
+                                        font-size: 12px;
                                     }
-                                    Text {
-                                        text: root.latest-package == "" ? "暂无部署包" : root.latest-package;
-                                        color: #111827;
-                                        font-size: 13px;
-                                        horizontal-stretch: 1;
-                                        overflow: elide;
-                                        vertical-alignment: center;
+                                    HorizontalBox {
+                                        spacing: 6px;
+                                        Text {
+                                            text: root.latest-package == "" ? "暂无部署包" : root.latest-package;
+                                            color: #312e81;
+                                            font-size: 13px;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                        }
+                                        if root.is-windows: AppButton {
+                                            text: "打开";
+                                            primary: true;
+                                            enabled: root.latest-package != "";
+                                            clicked => { root.open-package(); }
+                                        }
                                     }
-                                    if root.is-windows: AppButton {
-                                        text: "打开";
-                                        primary: true;
-                                        enabled: root.latest-package != "";
-                                        clicked => { root.open-package(); }
+                                }
+                            }
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                background: root.deploy-after-build ? #fce7f3 : #faf5ff;
+                                border-color: root.deploy-after-build ? #db2777 : #ddd6fe;
+                                border-width: root.deploy-after-build ? 2px : 1px;
+                                border-radius: 8px;
+                                VerticalBox {
+                                    padding: 8px;
+                                    spacing: 6px;
+                                    AppSwitch {
+                                        text: "打包后自动部署";
+                                        enabled: !root.active-running;
+                                        checked <=> root.deploy-after-build;
+                                    }
+                                    if root.deploy-after-build: HorizontalBox {
+                                        spacing: 8px;
+                                        AppSelect {
+                                            model: root.server-options;
+                                            current-value <=> root.server;
+                                            placeholder: "选择部署服务（必选）";
+                                        }
+                                        AppButton {
+                                            text: root.show-server-manager ? "关闭管理" : "管理地址";
+                                            primary: root.show-server-manager;
+                                            clicked => { root.show-server-manager = !root.show-server-manager; }
+                                        }
+                                    }
+                                    if root.deploy-after-build: HorizontalBox {
+                                        spacing: 8px;
+                                        Text {
+                                            text: "Token";
+                                            width: 40px;
+                                            color: #334155;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                        }
+                                        AppLineEdit {
+                                            text <=> root.token;
+                                            input-type: password;
+                                            placeholder-text: "Token（可选）";
+                                        }
+                                    }
+                                    if root.deploy-after-build && root.show-server-manager: Rectangle {
+                                        background: #ffffff;
+                                        border-color: #a5f3fc;
+                                        border-width: 1px;
+                                        border-radius: 8px;
+                                        VerticalBox {
+                                            padding: 6px;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "地址保存在 lm_packet/server（每行一个）";
+                                                color: #334155;
+                                                font-size: 12px;
+                                            }
+                                            HorizontalBox {
+                                                spacing: 6px;
+                                                AppLineEdit {
+                                                    min-width: 180px;
+                                                    text <=> root.new-server;
+                                                    placeholder-text: "http://192.168.1.10:9527";
+                                                }
+                                                AppButton {
+                                                    text: "保存";
+                                                    primary: true;
+                                                    enabled: root.new-server != "";
+                                                    clicked => { root.save-server(root.new-server); }
+                                                }
+                                                AppButton {
+                                                    text: "删除";
+                                                    enabled: root.server != "";
+                                                    clicked => { root.remove-server(root.server); }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -631,12 +662,13 @@ slint::slint! {
                             AppButton {
                                 text: root.active-running ? "● 执行中..." : root.active-action-label;
                                 primary: true;
-                                enabled: !root.active-running && (root.active-command != 3 || root.package != "");
+                                enabled: !root.active-running
+                                  && (root.active-command != 1 || !root.deploy-after-build || root.server != "");
                                 clicked => { root.run-command(root.active-command); }
                             }
                             AppButton {
                                 text: "停止当前指令";
-                                primary: true;
+                                primary: false;
                                 enabled: root.active-running;
                                 clicked => { root.stop-command(); }
                             }
@@ -656,12 +688,12 @@ slint::slint! {
                             spacing: 6px;
                             Text {
                                 text: "状态：";
-                                color: #475569;
+                                color: #6b7280;
                                 font-size: 12px;
                             }
                             Text {
                                 text: root.active-status;
-                                color: #111827;
+                                color: #312e81;
                                 font-size: 12px;
                                 horizontal-stretch: 1;
                                 overflow: elide;
@@ -670,8 +702,8 @@ slint::slint! {
 
                         Rectangle {
                             vertical-stretch: 1;
-                            background: #ffffff;
-                            border-color: #94a3b8;
+                            background: #0b0f14;
+                            border-color: #334155;
                             border-width: 1px;
                             border-radius: 10px;
                             OutputScrollView {
@@ -684,8 +716,8 @@ slint::slint! {
                                         text: root.styled-output;
                                         width: parent.width;
                                         vertical-alignment: top;
-                                        default-color: #111827;
-                                        link-color: #1d4ed8;
+                                        default-color: #d1d5db;
+                                        link-color: #60a5fa;
                                         default-font-family: "Consolas";
                                         default-font-size: 14px;
                                         link-clicked(link) => { root.open-link(link); }
@@ -694,7 +726,7 @@ slint::slint! {
                             }
                             if root.output == "": Text {
                                 text: "当前指令暂无日志，点击上方按钮开始执行。";
-                                color: #64748b;
+                                color: #9ca3af;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                                 wrap: word-wrap;
@@ -755,7 +787,7 @@ struct CommandFinished {
 }
 
 pub fn run() -> MyResult<()> {
-  let (packages, selected_package) = load_deployment_packages()?;
+  let (_, selected_package) = load_deployment_packages()?;
   let servers = load_server_addresses()?;
   let ui = MainWindow::new().map_err(|error| MyError::Msg(error.to_string()))?;
   let current_dir = std::env::current_dir()?;
@@ -766,9 +798,7 @@ pub fn run() -> MyResult<()> {
     .unwrap_or_else(|| current_dir_path.clone());
   ui.set_current_dir_name(current_dir_name.into());
   ui.set_current_dir_path(current_dir_path.into());
-  ui.set_package_options(string_model(packages));
-  ui.set_latest_package(selected_package.clone().into());
-  ui.set_package(selected_package.into());
+  ui.set_latest_package(selected_package.into());
   ui.set_is_windows(cfg!(windows));
   ui.set_server_options(string_model(servers.clone()));
   ui.set_server(servers.first().cloned().unwrap_or_default().into());
@@ -825,10 +855,8 @@ pub fn run() -> MyResult<()> {
         if let Some(Err(error)) = &refresh {
           status = format!("{status}；部署包列表刷新失败：{error}");
         }
-        if let Some(Ok((packages, selected_package))) = refresh {
-          ui.set_package_options(string_model(packages));
-          ui.set_latest_package(selected_package.clone().into());
-          ui.set_package(selected_package.into());
+        if let Some(Ok((_, selected_package))) = refresh {
+          ui.set_latest_package(selected_package.into());
         }
         let index = finished.command.index();
         let command_state = &mut guard.commands[index];
@@ -922,11 +950,11 @@ pub fn run() -> MyResult<()> {
           return;
         }
       }
-      let (sub_command, _) = match command_for_action(
+      let (sub_command, deployment) = match command_for_action(
         command.action(),
         &ui.get_server(),
         &ui.get_token(),
-        &ui.get_package(),
+        ui.get_deploy_after_build(),
       ) {
         Ok(command) => command,
         Err(message) => {
@@ -974,7 +1002,7 @@ pub fn run() -> MyResult<()> {
             .map_err(MyError::from)
             .and_then(|runtime| {
               runtime.block_on(async {
-                let task = do_handle(&sub_command);
+                let task = run_gui_action(&sub_command, deployment);
                 tokio::pin!(task);
                 tokio::select! {
                   result = &mut task => result,
@@ -1350,34 +1378,54 @@ fn command_for_action(
   action: &str,
   server: &str,
   token: &str,
-  package: &str,
-) -> Result<(SubCmd, &'static str), String> {
+  deploy_after_build: bool,
+) -> Result<(SubCmd, Option<UploadArgs>), String> {
   match action {
-    "start" => Ok((SubCmd::Start, "启动开发服务")),
-    "build" => Ok((SubCmd::Build, "打包")),
-    "install" => Ok((SubCmd::Install, "安装依赖")),
-    "upload" => {
-      let package = package.trim();
-      if package.is_empty() {
-        return Err("请先选择要上传的部署包文件。".to_string());
-      }
-      let server = match server.trim() {
-        "" => "http://127.0.0.1:9527",
-        server => server,
-      };
-      Ok((
-        SubCmd::Upload(UploadArgs {
+    "start" => Ok((SubCmd::Start, None)),
+    "build" => {
+      let deployment = if deploy_after_build {
+        let server = server.trim().trim_end_matches('/');
+        if server.is_empty() {
+          return Err("请选择打包后要部署到的服务地址。".to_string());
+        }
+        Some(UploadArgs {
           server: Some(server.to_string()),
           token: (!token.trim().is_empty()).then(|| token.trim().to_string()),
-          package: Some(package.to_string()),
+          package: None,
           latest: false,
-        }),
-        "上传部署包",
-      ))
+        })
+      } else {
+        None
+      };
+      Ok((SubCmd::Build, deployment))
     }
-    "libdev" => Ok((SubCmd::LibDev, "库开发准备")),
+    "install" => Ok((SubCmd::Install, None)),
+    "libdev" => Ok((SubCmd::LibDev, None)),
     _ => Err("不支持的指令。".to_string()),
   }
+}
+
+async fn run_gui_action(command: &SubCmd, deployment: Option<UploadArgs>) -> MyResult<()> {
+  do_handle(command).await?;
+  if let Some(mut upload_args) = deployment {
+    let latest =
+      tokio::fs::read_to_string(std::path::Path::new(PACK_DIR).join(LATEST_PACK)).await?;
+    let package = latest_package_name(&latest)?;
+    upload_args.package = Some(package);
+    command_output("打包完成，开始部署最新构建产物");
+    do_handle(&SubCmd::Upload(upload_args)).await?;
+  }
+  Ok(())
+}
+
+fn latest_package_name(latest: &str) -> MyResult<String> {
+  let latest = latest.trim();
+  let package = std::path::Path::new(latest)
+    .file_name()
+    .and_then(|name| name.to_str())
+    .filter(|name| *name == latest && name.ends_with(".tar.gz"))
+    .ok_or_else(|| MyError::Msg("打包完成，但 latest 未指向有效的部署包文件。".to_string()))?;
+  Ok(package.to_string())
 }
 
 fn open_package_in_explorer(package: &str) -> MyResult<()> {
@@ -1517,8 +1565,8 @@ fn escape_markdown(text: &str) -> String {
 #[cfg(test)]
 mod tests {
   use super::{
-    DEFAULT_SERVER_ADDRESSES, GUI_COMMANDS, GuiCommand, command_for_action, linkify_output,
-    open_package_in_explorer, parse_server_addresses, read_server_addresses,
+    DEFAULT_SERVER_ADDRESSES, GUI_COMMANDS, GuiCommand, command_for_action, latest_package_name,
+    linkify_output, open_package_in_explorer, parse_server_addresses, read_server_addresses,
     remove_server_address_from, save_server_address_to, select_latest_package,
   };
   use crate::client::argment::{SubCmd, UploadArgs};
@@ -1530,9 +1578,11 @@ mod tests {
       .map(|command| command.action())
       .collect::<Vec<_>>();
     assert!(actions.contains(&"libdev"));
+    assert!(!actions.contains(&"upload"));
     assert!(!actions.contains(&"doctor"));
     assert!(!actions.contains(&"doctor_rm"));
     assert!(!actions.contains(&"serve"));
+    assert_eq!(GUI_COMMANDS.len(), 4);
     for (index, command) in GUI_COMMANDS.iter().enumerate() {
       assert_eq!(GuiCommand::from_index(index), Some(*command));
       assert_eq!(command.index(), index);
@@ -1541,12 +1591,12 @@ mod tests {
 
   #[test]
   fn libdev_action_is_supported_and_serve_is_removed() {
-    let (command, label) = command_for_action("libdev", "", "", "").unwrap();
+    let (command, deployment) = command_for_action("libdev", "", "", false).unwrap();
     assert!(matches!(command, SubCmd::LibDev));
-    assert_eq!(label, "库开发准备");
-    assert!(command_for_action("serve", "", "", "").is_err());
-    assert!(command_for_action("doctor", "", "", "").is_err());
-    assert!(command_for_action("doctor_rm", "", "", "").is_err());
+    assert!(deployment.is_none());
+    assert!(command_for_action("serve", "", "", false).is_err());
+    assert!(command_for_action("doctor", "", "", false).is_err());
+    assert!(command_for_action("doctor_rm", "", "", false).is_err());
   }
 
   #[test]
@@ -1556,41 +1606,36 @@ mod tests {
   }
 
   #[test]
-  fn upload_action_uses_gui_values_without_interactive_prompts() {
-    let (command, _) = command_for_action(
-      "upload",
-      " http://localhost:9527/ ",
-      " secret ",
-      " lm_packet/app.tar.gz ",
-    )
-    .unwrap();
+  fn build_action_configures_optional_deployment_without_interactive_prompts() {
+    let (command, deployment) =
+      command_for_action("build", " http://localhost:9527/ ", " secret ", true).unwrap();
 
+    assert!(matches!(command, SubCmd::Build));
     assert!(matches!(
-      command,
-      SubCmd::Upload(UploadArgs {
+      deployment,
+      Some(UploadArgs {
         server: Some(server),
         token: Some(token),
-        package: Some(package),
+        package: None,
         latest: false,
-      }) if server == "http://localhost:9527/" && token == "secret" && package == "lm_packet/app.tar.gz"
+      }) if server == "http://localhost:9527" && token == "secret"
     ));
+    assert!(command_for_action("build", "", "", true).is_err());
+    assert!(command_for_action("unknown", "", "", false).is_err());
+    let (command, deployment) = command_for_action("build", "", "", false).unwrap();
+    assert!(matches!(command, SubCmd::Build));
+    assert!(deployment.is_none());
   }
 
   #[test]
-  fn upload_action_requires_package_and_rejects_unknown_actions() {
-    assert!(command_for_action("upload", "", "", "  ").is_err());
-    assert!(command_for_action("unknown", "", "", "").is_err());
-
-    let (command, _) = command_for_action("upload", "", "", "app.tar.gz").unwrap();
-    assert!(matches!(
-      command,
-      SubCmd::Upload(UploadArgs {
-        server: Some(server),
-        token: None,
-        package: Some(package),
-        latest: false,
-      }) if server == "http://127.0.0.1:9527" && package == "app.tar.gz"
-    ));
+  fn latest_package_name_must_be_a_tar_gz_basename() {
+    assert_eq!(
+      latest_package_name(" app_26_1229.tar.gz \n").unwrap(),
+      "app_26_1229.tar.gz"
+    );
+    assert!(latest_package_name("").is_err());
+    assert!(latest_package_name("../outside.tar.gz").is_err());
+    assert!(latest_package_name("not-a-package.zip").is_err());
   }
 
   #[test]
