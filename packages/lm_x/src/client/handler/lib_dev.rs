@@ -30,13 +30,11 @@ pub async fn do_libdev() -> MyResult<()> {
   }
   tokio::fs::remove_file("pnpm-workspace.yaml").await?;
 
-  let is_existed = tokio::fs::try_exists("../liblm/node_modules").await?;
-  if !is_existed {
-    let mut install_task = run_command_spawn("cd ../liblm && pnpm i && pnpm run build").await?;
+  let mut install_task =
+    run_command_spawn("cd ../liblm && git pull && pnpm i && pnpm run build").await?;
 
-    if !install_task.wait().await?.success() {
-      return Err("liblm 仓库初始化失败".into());
-    }
+  if !install_task.wait().await?.success() {
+    return Err("liblm 仓库初始化失败".into());
   }
 
   Ok(())
