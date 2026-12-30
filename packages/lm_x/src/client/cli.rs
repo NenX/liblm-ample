@@ -2,10 +2,7 @@ use clap::Parser;
 use napi_derive::napi;
 
 use crate::{
-  client::{
-    argment::Cli,
-    handle::do_handle,
-  },
+  client::{argment::Cli, handle::do_handle},
   util::MyResult,
 };
 

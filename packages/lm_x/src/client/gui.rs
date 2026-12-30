@@ -4,6 +4,8 @@ use std::{
   time::Duration,
 };
 
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use slint::{Timer, TimerMode};
 use tokio::{runtime::Builder, sync::watch};
 
@@ -24,6 +26,7 @@ const DEFAULT_SERVER_ADDRESSES: [&str; 2] = [
 ];
 
 const STOPPED_BY_USER: &str = "用户已停止当前任务";
+const UI_CONFIG_FILE: &str = "ui.json";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GuiCommand {
@@ -103,13 +106,14 @@ slint::slint! {
     component AppButton inherits Rectangle {
         in property <string> text;
         in property <bool> primary: false;
+        in property <bool> compact: false;
         in property <bool> enabled: true;
         out property <bool> has-focus: focus-scope.has-focus;
         callback clicked;
 
-        min-width: 96px;
-        min-height: 38px;
-        border-radius: 8px;
+        min-width: root.compact ? 68px : 96px;
+        height: root.compact ? 26px : 38px;
+        border-radius: root.compact ? 6px : 8px;
         border-width: focus-scope.has-focus ? 2px : 1px;
         border-color: focus-scope.has-focus ? #ec4899 : (root.primary ? #7c3aed : #c4b5fd);
         background: !root.enabled ? #e5e7eb : (root.primary ? (pointer-area.pressed ? #5b21b6 : (pointer-area.has-hover ? #6d28d9 : #7c3aed)) : (pointer-area.pressed ? #ddd6fe : (pointer-area.has-hover ? #f5f3ff : #ffffff)));
@@ -126,7 +130,7 @@ slint::slint! {
         Text {
             text: root.text;
             color: !root.enabled ? #6b7280 : (root.primary ? #ffffff : #4338ca);
-            font-size: 14px;
+            font-size: root.compact ? 12px : 14px;
             horizontal-alignment: center;
             vertical-alignment: center;
             overflow: elide;
@@ -391,6 +395,7 @@ slint::slint! {
         in-out property <string> server: "";
         in-out property <string> token: "";
         in-out property <[string]> server-options: [];
+        in-out property <bool> show-build-settings: false;
         in-out property <bool> show-server-manager: false;
         in-out property <bool> deploy-after-build: false;
         in-out property <string> new-server: "";
@@ -410,6 +415,11 @@ slint::slint! {
         callback open-package();
         callback save-server(string);
         callback remove-server(string);
+        callback persist-ui-settings();
+
+        changed server => { root.persist-ui-settings(); }
+        changed deploy-after-build => { root.persist-ui-settings(); }
+        changed follow-output => { root.persist-ui-settings(); }
 
         VerticalBox {
             padding: 12px;
@@ -538,125 +548,111 @@ slint::slint! {
                             }
                         }
 
-                        if root.active-command == 1: HorizontalBox {
-                            spacing: 8px;
+                        if root.active-command == 1: Rectangle {
+                            background: #faf5ff;
+                            border-color: #ddd6fe;
+                            border-width: 1px;
+                            border-radius: 10px;
 
-                            Rectangle {
-                                horizontal-stretch: 1;
-                                min-width: 0px;
-                                background: #faf5ff;
-                                border-color: #ddd6fe;
-                                border-width: 1px;
-                                border-radius: 8px;
-                                VerticalBox {
-                                    padding: 8px;
-                                    spacing: 4px;
-                                    Text {
-                                        text: "最新部署包";
-                                        color: #7c3aed;
-                                        font-size: 12px;
+                            VerticalBox {
+                                padding: 10px;
+                                spacing: 10px;
+
+                                HorizontalBox {
+                                    spacing: 8px;
+
+                                    AppButton {
+                                        text: root.show-build-settings ? "收起设置" : "打包设置";
+                                        primary: root.show-build-settings;
+                                        compact: true;
+                                        cross-axis-self-alignment: center;
+                                        clicked => {
+                                            root.show-build-settings = !root.show-build-settings;
+                                            if (!root.show-build-settings) {
+                                                root.show-server-manager = false;
+                                            }
+                                        }
                                     }
-                                    HorizontalBox {
-                                        spacing: 6px;
+
+                                    VerticalBox {
+                                        horizontal-stretch: 1;
+                                        spacing: 2px;
                                         Text {
-                                            text: root.latest-package == "" ? "暂无部署包" : root.latest-package;
-                                            color: #312e81;
+                                            text: root.latest-package == "" ? "暂无部署包，请先执行打包" : root.latest-package;
+                                            color: root.latest-package == "" ? #94a3b8 : #312e81;
                                             font-size: 13px;
-                                            horizontal-stretch: 1;
                                             overflow: elide;
-                                            vertical-alignment: center;
                                         }
-                                        if root.is-windows: AppButton {
-                                            text: "打开";
-                                            primary: true;
-                                            enabled: root.latest-package != "";
-                                            clicked => { root.open-package(); }
+                                        Text {
+                                            text: root.deploy-after-build
+                                                ? ("打包后自动部署：" + (root.server == "" ? "未选择部署服务" : root.server))
+                                                : "仅打包，不自动部署";
+                                            color: root.deploy-after-build ? #be185d : #6b7280;
+                                            font-size: 11px;
+                                            overflow: elide;
                                         }
+                                    }
+
+                                    if root.is-windows: AppButton {
+                                        text: "打开";
+                                        enabled: root.latest-package != "";
+                                        clicked => { root.open-package(); }
                                     }
                                 }
-                            }
 
-                            Rectangle {
-                                horizontal-stretch: 1;
-                                min-width: 0px;
-                                background: root.deploy-after-build ? #fce7f3 : #faf5ff;
-                                border-color: root.deploy-after-build ? #db2777 : #ddd6fe;
-                                border-width: root.deploy-after-build ? 2px : 1px;
-                                border-radius: 8px;
-                                VerticalBox {
-                                    padding: 8px;
-                                    spacing: 6px;
-                                    AppSwitch {
-                                        text: "打包后自动部署";
-                                        enabled: !root.active-running;
-                                        checked <=> root.deploy-after-build;
+                                if root.show-build-settings: VerticalBox {
+                                    spacing: 10px;
+
+                                    Rectangle {
+                                        height: 1px;
+                                        background: #ede9fe;
                                     }
-                                    if root.deploy-after-build: HorizontalBox {
-                                        spacing: 8px;
-                                        AppSelect {
-                                            model: root.server-options;
-                                            current-value <=> root.server;
-                                            placeholder: "选择部署服务（必选）";
+
+                                    HorizontalBox {
+                                        spacing: 10px;
+                                        AppSwitch {
+                                            text: "打包完成后自动部署";
+                                            enabled: !root.active-running;
+                                            checked <=> root.deploy-after-build;
                                         }
-                                        AppButton {
-                                            text: root.show-server-manager ? "关闭管理" : "管理地址";
-                                            primary: root.show-server-manager;
-                                            clicked => { root.show-server-manager = !root.show-server-manager; }
+                                        Rectangle {
+                                            horizontal-stretch: 1;
                                         }
-                                    }
-                                    if root.deploy-after-build: HorizontalBox {
-                                        spacing: 8px;
                                         Text {
-                                            text: "Token";
-                                            width: 40px;
-                                            color: #334155;
-                                            font-size: 13px;
+                                            text: root.deploy-after-build ? "打包并部署" : "仅打包";
+                                            color: root.deploy-after-build ? #be185d : #6b7280;
+                                            font-size: 12px;
                                             vertical-alignment: center;
                                         }
-                                        AppLineEdit {
-                                            text <=> root.token;
-                                            input-type: password;
-                                            placeholder-text: "Token（可选）";
-                                        }
                                     }
-                                    if root.deploy-after-build && root.show-server-manager: Rectangle {
-                                        background: #ffffff;
-                                        border-color: #a5f3fc;
-                                        border-width: 1px;
-                                        border-radius: 8px;
-                                        VerticalBox {
-                                            padding: 6px;
-                                            spacing: 4px;
+
+                                    if root.deploy-after-build: VerticalBox {
+                                        spacing: 8px;
+
+                                        HorizontalBox {
+                                            spacing: 8px;
                                             Text {
-                                                text: "地址保存在 lm_packet/server（每行一个）";
+                                                text: "部署服务";
+                                                width: 64px;
                                                 color: #334155;
-                                                font-size: 12px;
+                                                font-size: 13px;
+                                                vertical-alignment: center;
                                             }
-                                            HorizontalBox {
-                                                spacing: 6px;
-                                                AppLineEdit {
-                                                    min-width: 180px;
-                                                    text <=> root.new-server;
-                                                    placeholder-text: "http://192.168.1.10:9527";
-                                                }
-                                                AppButton {
-                                                    text: "保存";
-                                                    primary: true;
-                                                    enabled: root.new-server != "";
-                                                    clicked => { root.save-server(root.new-server); }
-                                                }
-                                                AppButton {
-                                                    text: "删除";
-                                                    enabled: root.server != "";
-                                                    clicked => { root.remove-server(root.server); }
-                                                }
+                                            AppSelect {
+                                                model: root.server-options;
+                                                current-value <=> root.server;
+                                                placeholder: "选择部署服务（必选）";
+                                            }
+                                            AppButton {
+                                                text: "管理地址";
+                                                clicked => { root.show-server-manager = true; }
                                             }
                                         }
+
                                     }
                                 }
                             }
                         }
-
                         HorizontalBox {
                             spacing: 8px;
                             AppButton {
@@ -737,6 +733,123 @@ slint::slint! {
                 }
             }
         }
+        if root.show-server-manager: Rectangle {
+            x: 0;
+            y: 0;
+            width: root.width;
+            height: root.height;
+            z: 100;
+            background: #0f172a99;
+
+            TouchArea {
+                mouse-cursor: default;
+                clicked => { root.show-server-manager = false; }
+            }
+
+            dialog := Rectangle {
+                x: (root.width - self.width) / 2;
+                y: (root.height - self.height) / 2;
+                width: min(root.width - 80px, 680px);
+                height: min(root.height - 80px, 520px);
+                background: #ffffff;
+                border-color: #c4b5fd;
+                border-width: 1px;
+                border-radius: 12px;
+                drop-shadow-blur: 18px;
+                drop-shadow-color: #00000055;
+                drop-shadow-offset-y: 6px;
+
+                dialog-blocker := TouchArea {
+                    mouse-cursor: default;
+                }
+
+                VerticalBox {
+                    padding: 16px;
+                    spacing: 12px;
+
+                    HorizontalBox {
+                        spacing: 8px;
+                        Text {
+                            text: "部署服务地址管理";
+                            color: #312e81;
+                            font-size: 17px;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: "保存在 lm_packet/ui.json";
+                            color: #6b7280;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                        AppButton {
+                            text: "关闭";
+                            compact: true;
+                            cross-axis-self-alignment: center;
+                            clicked => { root.show-server-manager = false; }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 1px;
+                        background: #ede9fe;
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        background: #faf5ff;
+                        border-color: #ede9fe;
+                        border-width: 1px;
+                        border-radius: 8px;
+
+                        if root.server-options.length > 0: ScrollView {
+                            width: parent.width;
+                            height: parent.height;
+                            VerticalBox {
+                                width: parent.width;
+                                padding: 8px;
+                                spacing: 6px;
+
+                                for option in root.server-options: HorizontalBox {
+                                    spacing: 6px;
+                                    AppButton {
+                                        text: (root.server == option ? "✓ " : "") + option;
+                                        primary: root.server == option;
+                                        horizontal-stretch: 1;
+                                        clicked => { root.server = option; }
+                                    }
+                                    AppButton {
+                                        text: "删除";
+                                        clicked => { root.remove-server(option); }
+                                    }
+                                }
+                            }
+                        }
+                        if root.server-options.length == 0: Text {
+                            text: "暂无已保存的部署服务地址";
+                            color: #94a3b8;
+                            font-size: 13px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    HorizontalBox {
+                        spacing: 8px;
+                        AppLineEdit {
+                            text <=> root.new-server;
+                            placeholder-text: "新增地址，如 http://192.168.1.10:9527";
+                        }
+                        AppButton {
+                            text: "保存地址";
+                            primary: true;
+                            enabled: root.new-server != "";
+                            clicked => { root.save-server(root.new-server); }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 struct CommandState {
@@ -788,7 +901,7 @@ struct CommandFinished {
 
 pub fn run() -> MyResult<()> {
   let (_, selected_package) = load_deployment_packages()?;
-  let servers = load_server_addresses()?;
+  let ui_config = load_ui_config()?;
   let ui = MainWindow::new().map_err(|error| MyError::Msg(error.to_string()))?;
   let current_dir = std::env::current_dir()?;
   let current_dir_path = current_dir.display().to_string();
@@ -800,8 +913,10 @@ pub fn run() -> MyResult<()> {
   ui.set_current_dir_path(current_dir_path.into());
   ui.set_latest_package(selected_package.into());
   ui.set_is_windows(cfg!(windows));
-  ui.set_server_options(string_model(servers.clone()));
-  ui.set_server(servers.first().cloned().unwrap_or_default().into());
+  ui.set_server_options(string_model(ui_config.server_options));
+  ui.set_server(ui_config.server.into());
+  ui.set_deploy_after_build(ui_config.deploy_after_build);
+  ui.set_follow_output(ui_config.follow_output);
   let state = Arc::new(Mutex::new(UiState::new()));
   let task_threads = Arc::new(Mutex::new(Vec::<thread::JoinHandle<()>>::new()));
   let (finished_sender, finished_receiver) = mpsc::channel::<CommandFinished>();
@@ -981,6 +1096,10 @@ pub fn run() -> MyResult<()> {
       }
 
       ui.set_follow_output(true);
+      if command == GuiCommand::Build {
+        ui.set_show_build_settings(false);
+        ui.set_show_server_manager(false);
+      }
       {
         let guard = state
           .lock()
@@ -1092,9 +1211,9 @@ pub fn run() -> MyResult<()> {
       };
       let address = address.to_string().trim().to_string();
       match save_server_address(&address) {
-        Ok(servers) => {
-          ui.set_server_options(string_model(servers));
-          ui.set_server(address.clone().into());
+        Ok(config) => {
+          ui.set_server_options(string_model(config.server_options));
+          ui.set_server(config.server.into());
           ui.set_new_server("".into());
           ui.set_show_server_manager(false);
           ui.set_status(format!("已保存服务地址：{address}").into());
@@ -1114,14 +1233,26 @@ pub fn run() -> MyResult<()> {
       };
       let address = address.to_string();
       match remove_server_address(&address) {
-        Ok(servers) => {
-          ui.set_server_options(string_model(servers.clone()));
-          ui.set_server(servers.first().cloned().unwrap_or_default().into());
+        Ok(config) => {
+          ui.set_server_options(string_model(config.server_options));
+          ui.set_server(config.server.into());
           ui.set_status(format!("已删除服务地址：{address}").into());
         }
         Err(error) => {
           ui.set_status(format!("删除服务地址失败：{error}").into());
         }
+      }
+    }
+  });
+
+  ui.on_persist_ui_settings({
+    let ui_weak = ui.as_weak();
+    move || {
+      let Some(ui) = ui_weak.upgrade() else {
+        return;
+      };
+      if let Err(error) = persist_ui_preferences(&ui) {
+        ui.set_status(format!("保存界面设置失败：{error}").into());
       }
     }
   });
@@ -1277,39 +1408,107 @@ fn load_deployment_packages() -> MyResult<(Vec<String>, String)> {
   Ok((packages, selected))
 }
 
-fn load_server_addresses() -> MyResult<Vec<String>> {
-  read_server_addresses(&std::path::Path::new(PACK_DIR).join("server"))
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct UiConfig {
+  #[serde(default)]
+  deploy_after_build: bool,
+  #[serde(default)]
+  server: String,
+  #[serde(default = "default_server_options")]
+  server_options: Vec<String>,
+  #[serde(default = "default_true")]
+  follow_output: bool,
+  #[serde(flatten)]
+  extra: Map<String, Value>,
 }
 
-fn read_server_addresses(path: &std::path::Path) -> MyResult<Vec<String>> {
+impl Default for UiConfig {
+  fn default() -> Self {
+    Self {
+      deploy_after_build: false,
+      server: String::new(),
+      server_options: default_server_options(),
+      follow_output: true,
+      extra: Map::new(),
+    }
+  }
+}
+
+impl UiConfig {
+  fn normalize(mut self) -> Self {
+    self.server = self.server.trim().to_string();
+    self.server_options = normalize_server_addresses(self.server_options);
+    if !self
+      .server_options
+      .iter()
+      .any(|address| address == &self.server)
+    {
+      self.server = self.server_options.first().cloned().unwrap_or_default();
+    }
+    self
+  }
+}
+
+fn default_true() -> bool {
+  true
+}
+
+fn default_server_options() -> Vec<String> {
+  DEFAULT_SERVER_ADDRESSES
+    .iter()
+    .map(|address| (*address).to_string())
+    .collect()
+}
+
+fn ui_config_path() -> std::path::PathBuf {
+  std::path::Path::new(PACK_DIR).join(UI_CONFIG_FILE)
+}
+
+fn load_ui_config() -> MyResult<UiConfig> {
+  load_ui_config_from(&ui_config_path())
+}
+
+fn load_ui_config_from(path: &std::path::Path) -> MyResult<UiConfig> {
   let contents = match std::fs::read_to_string(path) {
     Ok(contents) => contents,
     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-      return Ok(
-        DEFAULT_SERVER_ADDRESSES
-          .iter()
-          .map(|address| (*address).to_string())
-          .collect(),
-      );
+      return Ok(UiConfig::default().normalize());
     }
     Err(error) => return Err(error.into()),
   };
+  if contents.trim().is_empty() {
+    return Ok(UiConfig::default().normalize());
+  }
 
-  Ok(parse_server_addresses(&contents))
+  let config: UiConfig = serde_json::from_str(&contents)?;
+  Ok(config.normalize())
+}
+
+fn write_ui_config_to(path: &std::path::Path, config: &UiConfig) -> MyResult<()> {
+  if let Some(parent) = path.parent() {
+    std::fs::create_dir_all(parent)?;
+  }
+  let contents = serde_json::to_string_pretty(config)?;
+  std::fs::write(path, format!("{contents}\n"))?;
+  Ok(())
 }
 
 fn parse_server_addresses(contents: &str) -> Vec<String> {
-  let mut addresses = Vec::new();
-  for address in contents
-    .lines()
-    .map(str::trim)
-    .filter(|line| !line.is_empty())
-  {
-    if !addresses.iter().any(|existing| existing == address) {
-      addresses.push(address.to_string());
+  normalize_server_addresses(contents.lines().map(str::to_string))
+}
+
+fn normalize_server_addresses<I>(addresses: I) -> Vec<String>
+where
+  I: IntoIterator<Item = String>,
+{
+  let mut normalized = Vec::new();
+  for address in addresses {
+    let address = address.trim();
+    if !address.is_empty() && !normalized.iter().any(|existing| existing == address) {
+      normalized.push(address.to_string());
     }
   }
-  addresses
+  normalized
 }
 
 fn select_latest_package(packages: &[String], latest: &str) -> String {
@@ -1320,58 +1519,61 @@ fn select_latest_package(packages: &[String], latest: &str) -> String {
     .unwrap_or_default()
 }
 
-fn save_server_address(address: &str) -> MyResult<Vec<String>> {
-  let path = std::path::Path::new(PACK_DIR).join("server");
-  save_server_address_to(&path, address)
+fn save_server_address(address: &str) -> MyResult<UiConfig> {
+  save_server_address_to(&ui_config_path(), address)
 }
 
-fn save_server_address_to(path: &std::path::Path, address: &str) -> MyResult<Vec<String>> {
+fn save_server_address_to(path: &std::path::Path, address: &str) -> MyResult<UiConfig> {
   let address = address.trim();
   if address.is_empty() {
     return Err("服务器地址不能为空".into());
   }
 
-  let mut addresses = read_server_addresses(path)?;
-  if !addresses.iter().any(|existing| existing == address) {
-    addresses.push(address.to_string());
+  let mut config = load_ui_config_from(path)?;
+  if !config
+    .server_options
+    .iter()
+    .any(|existing| existing == address)
+  {
+    config.server_options.push(address.to_string());
   }
-  write_server_addresses(path, &addresses)?;
-  Ok(addresses)
+  config.server = address.to_string();
+  write_ui_config_to(path, &config)?;
+  Ok(config)
 }
 
-fn remove_server_address(address: &str) -> MyResult<Vec<String>> {
-  let path = std::path::Path::new(PACK_DIR).join("server");
-  remove_server_address_from(&path, address)
+fn remove_server_address(address: &str) -> MyResult<UiConfig> {
+  remove_server_address_from(&ui_config_path(), address)
 }
 
-fn remove_server_address_from(path: &std::path::Path, address: &str) -> MyResult<Vec<String>> {
+fn remove_server_address_from(path: &std::path::Path, address: &str) -> MyResult<UiConfig> {
   let address = address.trim();
   if address.is_empty() {
     return Err("请选择要删除的部署服务地址".into());
   }
 
-  let mut addresses = read_server_addresses(path)?;
-  let previous_len = addresses.len();
-  addresses.retain(|existing| existing != address);
-  if addresses.len() == previous_len {
+  let mut config = load_ui_config_from(path)?;
+  let previous_len = config.server_options.len();
+  config.server_options.retain(|existing| existing != address);
+  if config.server_options.len() == previous_len {
     return Err(format!("未找到要删除的部署服务地址：{address}").into());
   }
+  if config.server == address {
+    config.server = config.server_options.first().cloned().unwrap_or_default();
+  }
 
-  write_server_addresses(path, &addresses)?;
-  Ok(addresses)
+  write_ui_config_to(path, &config)?;
+  Ok(config)
 }
 
-fn write_server_addresses(path: &std::path::Path, addresses: &[String]) -> MyResult<()> {
-  if let Some(parent) = path.parent() {
-    std::fs::create_dir_all(parent)?;
-  }
-  let contents = if addresses.is_empty() {
-    String::new()
-  } else {
-    format!("{}\n", addresses.join("\n"))
-  };
-  std::fs::write(path, contents)?;
-  Ok(())
+fn persist_ui_preferences(ui: &MainWindow) -> MyResult<()> {
+  let path = ui_config_path();
+  let mut config = load_ui_config_from(&path)?;
+  config.deploy_after_build = ui.get_deploy_after_build();
+  config.follow_output = ui.get_follow_output();
+  config.server = ui.get_server().trim().to_string();
+  config = config.normalize();
+  write_ui_config_to(&path, &config)
 }
 
 fn command_for_action(
@@ -1453,123 +1655,31 @@ fn open_package_in_explorer(package: &str) -> MyResult<()> {
 }
 
 fn linkify_output(output: &str) -> String {
-  let output = strip_ansi_escape_sequences(output);
-  let mut result = String::with_capacity(output.len());
-  let mut remaining = output.as_str();
-
-  while let Some((start, prefix)) = ["https://", "http://"]
-    .into_iter()
-    .filter_map(|prefix| remaining.find(prefix).map(|start| (start, prefix)))
-    .min_by_key(|(start, _)| *start)
-  {
-    result.push_str(&escape_markdown(&remaining[..start]));
-    let after_prefix = &remaining[start..];
-    let end = after_prefix
-      .find(|character: char| {
-        character.is_whitespace() || matches!(character, '<' | '>' | '"' | '\'' | '`')
-      })
-      .unwrap_or(after_prefix.len());
-    let mut url_end = end;
-    while url_end > prefix.len()
-      && matches!(
-        after_prefix.as_bytes()[url_end - 1],
-        b'.' | b',' | b';' | b'!'
-      )
-    {
-      url_end -= 1;
-    }
-
-    if url_end == prefix.len() {
-      result.push_str(&escape_markdown(prefix));
-      remaining = &after_prefix[prefix.len()..];
-      continue;
-    }
-
-    result.push('<');
-    result.push_str(&after_prefix[..url_end]);
-    result.push('>');
-    remaining = &after_prefix[url_end..];
-  }
-
-  result.push_str(&escape_markdown(remaining));
-  result
-}
-
-fn strip_ansi_escape_sequences(text: &str) -> String {
-  let mut output = String::with_capacity(text.len());
-  let mut characters = text.chars().peekable();
-
-  while let Some(character) = characters.next() {
-    if character != '\x1b' {
-      output.push(character);
-      continue;
-    }
-
-    match characters.next() {
-      Some('[') => {
-        for character in characters.by_ref() {
-          if ('@'..='~').contains(&character) {
-            break;
-          }
-        }
-      }
-      Some(']') => {
-        while let Some(character) = characters.next() {
-          if character == '\x07' {
-            break;
-          }
-          if character == '\x1b' && characters.next_if_eq(&'\\').is_some() {
-            break;
-          }
-        }
-      }
-      Some('(' | ')') => {
-        characters.next();
-      }
-      Some(_) | None => {}
-    }
-  }
-
-  output
+  super::ansi::ansi_to_markdown(output)
 }
 
 fn update_display_output(ui: &MainWindow, output: String) {
   ui.set_output(output.clone().into());
-  match slint::StyledText::from_markdown(&linkify_output(&output)) {
+  let markdown = linkify_output(&output);
+  match slint::StyledText::from_markdown(&markdown) {
     Ok(styled_output) => ui.set_styled_output(styled_output),
     Err(error) => {
-      ui.set_styled_output(slint::StyledText::from_plain_text(&output));
+      let plain_output = super::ansi::ansi_to_plain_text(&output);
+      ui.set_styled_output(slint::StyledText::from_plain_text(&plain_output));
       ui.set_status(format!("日志格式化失败：{error}").into());
     }
   }
 }
-
-fn escape_markdown(text: &str) -> String {
-  let mut escaped = String::with_capacity(text.len());
-  for character in text.chars() {
-    match character {
-      '&' => escaped.push_str("&amp;"),
-      '<' => escaped.push_str("&lt;"),
-      '>' => escaped.push_str("&gt;"),
-      '\\' | '`' | '*' | '_' | '{' | '}' | '[' | ']' | '(' | ')' | '#' | '+' | '-' | '.' | '!'
-      | '|' => {
-        escaped.push('\\');
-        escaped.push(character);
-      }
-      _ => escaped.push(character),
-    }
-  }
-  escaped
-}
-
 #[cfg(test)]
 mod tests {
   use super::{
-    DEFAULT_SERVER_ADDRESSES, GUI_COMMANDS, GuiCommand, command_for_action, latest_package_name,
-    linkify_output, open_package_in_explorer, parse_server_addresses, read_server_addresses,
-    remove_server_address_from, save_server_address_to, select_latest_package,
+    DEFAULT_SERVER_ADDRESSES, GUI_COMMANDS, GuiCommand, UiConfig, command_for_action,
+    latest_package_name, linkify_output, load_ui_config_from, open_package_in_explorer,
+    parse_server_addresses, remove_server_address_from,
+    save_server_address_to, select_latest_package, write_ui_config_to,
   };
   use crate::client::argment::{SubCmd, UploadArgs};
+  use serde_json::Map;
 
   #[test]
   fn gui_commands_include_libdev_without_serve() {
@@ -1650,7 +1760,7 @@ mod tests {
   }
 
   #[test]
-  fn server_addresses_are_trimmed_and_saved_as_lines() {
+  fn server_addresses_are_trimmed_and_saved_in_ui_json() {
     assert_eq!(
       parse_server_addresses(" http://first:9527 \n\nhttp://second:9527\nhttp://first:9527\n"),
       ["http://first:9527", "http://second:9527"]
@@ -1660,26 +1770,45 @@ mod tests {
       .duration_since(std::time::UNIX_EPOCH)
       .unwrap()
       .as_nanos();
-    let directory = std::env::temp_dir().join(format!(
-      "lm_x_server_options_{}_{}",
-      std::process::id(),
-      unique
-    ));
-    let path = directory.join("server");
+    let directory =
+      std::env::temp_dir().join(format!("lm_x_ui_config_{}_{}", std::process::id(), unique));
+    let path = directory.join("ui.json");
     std::fs::create_dir_all(&directory).unwrap();
-    std::fs::write(&path, "http://existing:9527\n").unwrap();
+    std::fs::write(
+      &path,
+      r#"{"deploy_after_build":true,"follow_output":false,"window_theme":"light","server_options":["http://existing:9527"]}"#,
+    )
+    .unwrap();
 
     let saved = save_server_address_to(&path, " https://deploy.example:9527 ").unwrap();
     assert_eq!(
-      saved,
+      saved.server_options,
       ["http://existing:9527", "https://deploy.example:9527"]
     );
+    assert_eq!(saved.server, "https://deploy.example:9527");
+    let stored: serde_json::Value =
+      serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(stored["deploy_after_build"], true);
+    assert_eq!(stored["follow_output"], false);
+    assert_eq!(stored["window_theme"], "light");
     assert_eq!(
-      read_server_addresses(&path).unwrap(),
+      stored["server_options"],
+      serde_json::json!(["http://existing:9527", "https://deploy.example:9527"])
+    );
+
+    let loaded = load_ui_config_from(&path).unwrap();
+    assert_eq!(
+      loaded.server_options,
       ["http://existing:9527", "https://deploy.example:9527"]
     );
+    assert_eq!(loaded.server, "https://deploy.example:9527");
+    assert!(loaded.deploy_after_build);
+    assert!(!loaded.follow_output);
+    assert_eq!(loaded.extra["window_theme"], "light");
+
+    let saved = save_server_address_to(&path, "https://deploy.example:9527").unwrap();
     assert_eq!(
-      save_server_address_to(&path, "https://deploy.example:9527").unwrap(),
+      saved.server_options,
       ["http://existing:9527", "https://deploy.example:9527"]
     );
 
@@ -1688,30 +1817,84 @@ mod tests {
   }
 
   #[test]
-  fn missing_server_file_uses_defaults_and_deletion_persists() {
+  fn missing_ui_config_uses_defaults_and_deletion_persists() {
     let unique = std::time::SystemTime::now()
       .duration_since(std::time::UNIX_EPOCH)
       .unwrap()
       .as_nanos();
     let directory = std::env::temp_dir().join(format!(
-      "lm_x_server_defaults_{}_{}",
+      "lm_x_ui_defaults_{}_{}",
       std::process::id(),
       unique
     ));
-    let path = directory.join("server");
+    let path = directory.join("ui.json");
     let defaults = DEFAULT_SERVER_ADDRESSES
       .iter()
       .map(|address| (*address).to_string())
       .collect::<Vec<_>>();
 
-    assert_eq!(read_server_addresses(&path).unwrap(), defaults);
-    let remaining = remove_server_address_from(&path, DEFAULT_SERVER_ADDRESSES[0]).unwrap();
-    assert_eq!(remaining, [DEFAULT_SERVER_ADDRESSES[1]]);
-    assert_eq!(read_server_addresses(&path).unwrap(), remaining);
+    let loaded = load_ui_config_from(&path).unwrap();
+    assert_eq!(loaded.server_options, defaults);
+    assert_eq!(loaded.server, DEFAULT_SERVER_ADDRESSES[0]);
+    assert!(!loaded.deploy_after_build);
+    assert!(loaded.follow_output);
 
-    let remaining = remove_server_address_from(&path, DEFAULT_SERVER_ADDRESSES[1]).unwrap();
-    assert!(remaining.is_empty());
-    assert!(read_server_addresses(&path).unwrap().is_empty());
+    let config = remove_server_address_from(&path, DEFAULT_SERVER_ADDRESSES[0]).unwrap();
+    assert_eq!(config.server_options, [DEFAULT_SERVER_ADDRESSES[1]]);
+    assert_eq!(config.server, DEFAULT_SERVER_ADDRESSES[1]);
+    assert_eq!(
+      load_ui_config_from(&path).unwrap().server_options,
+      config.server_options
+    );
+
+    let config = remove_server_address_from(&path, DEFAULT_SERVER_ADDRESSES[1]).unwrap();
+    assert!(config.server_options.is_empty());
+    assert!(config.server.is_empty());
+    assert!(
+      load_ui_config_from(&path)
+        .unwrap()
+        .server_options
+        .is_empty()
+    );
+    assert!(
+      serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path).unwrap())
+        .unwrap()
+        .get("server_options")
+        .is_some()
+    );
+
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(directory).unwrap();
+  }
+
+  #[test]
+  fn empty_ui_config_uses_defaults_and_write_round_trips() {
+    let unique = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .unwrap()
+      .as_nanos();
+    let directory =
+      std::env::temp_dir().join(format!("lm_x_ui_empty_{}_{}", std::process::id(), unique));
+    let path = directory.join("ui.json");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(&path, "").unwrap();
+
+    let loaded = load_ui_config_from(&path).unwrap();
+    assert_eq!(loaded.server_options.len(), DEFAULT_SERVER_ADDRESSES.len());
+    assert_eq!(loaded.server, DEFAULT_SERVER_ADDRESSES[0]);
+
+    let config = UiConfig {
+      deploy_after_build: true,
+      server: "http://custom:9527".to_string(),
+      server_options: vec!["http://custom:9527".to_string()],
+      follow_output: false,
+      extra: Map::new(),
+    };
+    write_ui_config_to(&path, &config).unwrap();
+    let loaded = load_ui_config_from(&path).unwrap();
+    assert!(loaded.deploy_after_build);
+    assert!(!loaded.follow_output);
+    assert_eq!(loaded.server, "http://custom:9527");
 
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(directory).unwrap();

@@ -336,6 +336,8 @@ fn spawn_command(mut command: Command) -> io::Result<CommandChild> {
   if output_sender.is_some() {
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::piped());
+    command.env("FORCE_COLOR", "1");
+    command.env("CLICOLOR_FORCE", "1");
   }
   let mut child = command.spawn()?;
   let process_id = child.id();
@@ -512,13 +514,17 @@ mod tests {
     {
       let _guard = enter_command_context(first_context);
       command_output("first-context-message");
-      let mut echo = run_command_spawn("echo first-context-output").await.unwrap();
+      let mut echo = run_command_spawn("echo first-context-output")
+        .await
+        .unwrap();
       assert!(echo.wait().await.unwrap().success());
     }
     {
       let _guard = enter_command_context(second_context);
       command_output("second-context-message");
-      let mut echo = run_command_spawn("echo second-context-output").await.unwrap();
+      let mut echo = run_command_spawn("echo second-context-output")
+        .await
+        .unwrap();
       assert!(echo.wait().await.unwrap().success());
     }
 

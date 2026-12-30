@@ -3,10 +3,7 @@ use std::process;
 use inquire::Select;
 
 use crate::{
-  client::{
-    argment::SubCmd,
-    handle::do_handle,
-  },
+  client::{argment::SubCmd, handle::do_handle},
   util::MyResult,
 };
 

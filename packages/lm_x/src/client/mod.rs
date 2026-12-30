@@ -1,3 +1,4 @@
+mod ansi;
 mod argment;
 mod cli;
 mod gui;

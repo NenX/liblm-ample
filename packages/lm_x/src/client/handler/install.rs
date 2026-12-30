@@ -1,8 +1,4 @@
-
-
-use crate::util::{
-  MyResult, copy_envjs, copy_static, run_command_spawn,
-};
+use crate::util::{MyResult, copy_envjs, copy_static, run_command_spawn};
 
 pub async fn do_install() -> MyResult<()> {
   let mut start_task = run_command_spawn("pnpm i").await?;
