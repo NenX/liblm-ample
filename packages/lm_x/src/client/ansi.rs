@@ -131,12 +131,98 @@ impl StyledLinesBuilder {
     self.pending_carriage_return = false;
   }
 
+  fn clear(&mut self) {
+    self.lines.clear();
+    self.current.clear();
+    self.pending_carriage_return = false;
+  }
+
   fn finish(mut self) -> Vec<Vec<StyledRun>> {
     if !self.current.is_empty() || self.lines.is_empty() {
       self.lines.push(self.current);
     }
     self.lines
   }
+}
+
+/// 返回最后一个完整清屏控制序列之后的内容。
+///
+/// 支持常见的跨平台清屏序列：`ESC c`（RIS）、`CSI 2 J`（清屏）、
+/// `CSI 3 J`（清滚动缓冲）以及换页符 `\f`。
+/// 若输入尾部只有不完整的转义序列，则保持不变，等待后续分块补齐。
+pub fn strip_before_last_clear(input: &str) -> &str {
+  let bytes = input.as_bytes();
+  let mut index = 0usize;
+  let mut last_clear_end = 0usize;
+  while index < bytes.len() {
+    match bytes[index] {
+      0x0c => {
+        index += 1;
+        last_clear_end = index;
+      }
+      0x1b => {
+        index += 1;
+        if index >= bytes.len() {
+          break;
+        }
+        match bytes[index] {
+          b'c' => {
+            index += 1;
+            last_clear_end = index;
+          }
+          b'[' => {
+            index += 1;
+            let parameters_start = index;
+            while index < bytes.len() && !(0x40..=0x7e).contains(&bytes[index]) {
+              index += 1;
+            }
+            if index < bytes.len() {
+              let final_byte = bytes[index];
+              if final_byte == b'J'
+                && matches!(&input[parameters_start..index], "2" | "3" | "?2" | "?3")
+              {
+                last_clear_end = index + 1;
+              }
+              index += 1;
+            }
+          }
+          b']' => index = skip_osc_bytes(bytes, index + 1),
+          b'P' | b'_' | b'^' | b'X' => {
+            index = skip_string_terminated_bytes(bytes, index + 1);
+          }
+          b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/' => {
+            index = (index + 1).min(bytes.len());
+          }
+          _ => index += 1,
+        }
+      }
+      _ => index += 1,
+    }
+  }
+  &input[last_clear_end..]
+}
+
+fn skip_osc_bytes(bytes: &[u8], mut index: usize) -> usize {
+  while index < bytes.len() {
+    if bytes[index] == 0x07 {
+      return index + 1;
+    }
+    if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'\\') {
+      return index + 2;
+    }
+    index += 1;
+  }
+  bytes.len()
+}
+
+fn skip_string_terminated_bytes(bytes: &[u8], mut index: usize) -> usize {
+  while index < bytes.len() {
+    if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'\\') {
+      return index + 2;
+    }
+    index += 1;
+  }
+  bytes.len()
 }
 
 /// 避免 Markdown 把行首缩进解析成缩进代码块，同时保留控制台中的对齐空格。
@@ -172,6 +258,7 @@ fn parse_styled_lines(input: &str) -> Vec<Vec<StyledRun>> {
       '\n' => builder.newline(),
       '\t' => builder.push_char('\t', style),
       '\x08' => builder.backspace(),
+      '\x0c' => builder.clear(),
       character if character.is_control() => {}
       character => builder.push_char(character, style),
     }
@@ -197,11 +284,17 @@ fn handle_escape_sequence(
             if parameter == "2" {
               builder.clear_line();
             }
+          } else if character == 'J' && matches!(parameters.trim_start_matches('?'), "2" | "3") {
+            builder.clear();
           }
           break;
         }
         parameters.push(character);
       }
+    }
+    Some('c') => {
+      builder.clear();
+      *style = AnsiStyle::default();
     }
     Some(']') => skip_osc_sequence(characters),
     Some('P' | '_' | '^' | 'X') => skip_string_terminated_sequence(characters),
@@ -521,7 +614,7 @@ fn escape_markdown(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-  use super::{ansi_to_markdown, linkify_output};
+  use super::{ansi_to_markdown, linkify_output, strip_before_last_clear};
 
   fn assert_markdown_parses(markdown: &str) {
     assert!(
@@ -621,6 +714,32 @@ mod tests {
     assert_eq!(
       ansi_to_markdown("\x1b[2K\x1b[?25lvisible\x1b]0;title\x07\x1b[?25h"),
       "visible"
+    );
+  }
+
+  #[test]
+  fn clear_sequences_discard_previous_output() {
+    assert_eq!(ansi_to_markdown("old\x1bcnew"), "new");
+    assert_eq!(ansi_to_markdown("old\x1b[2Jnew"), "new");
+    assert_eq!(ansi_to_markdown("old\x1b[2J\x1b[Hnew"), "new");
+    assert_eq!(ansi_to_markdown("old\x1b[3Jnew"), "new");
+    assert_eq!(ansi_to_markdown("old\x0cnew"), "new");
+    assert_eq!(ansi_to_markdown("\x1b[31mold\x1bcplain"), "plain");
+    assert_eq!(ansi_to_markdown("old\x1b[2J"), "");
+  }
+
+  #[test]
+  fn clear_sequence_scanner_handles_chunks_and_osc() {
+    assert_eq!(strip_before_last_clear("old\x1b[2Jmid\x1b[3Jnew"), "new");
+    assert_eq!(strip_before_last_clear("old\x1bc"), "");
+    assert_eq!(strip_before_last_clear("old\x1b[2"), "old\x1b[2");
+    assert_eq!(
+      strip_before_last_clear("\x1b]0;old\x1b[2Jtitle\x07keep"),
+      "\x1b]0;old\x1b[2Jtitle\x07keep"
+    );
+    assert_eq!(
+      strip_before_last_clear("\x1b]0;title\x07old\x1bcnew"),
+      "new"
     );
   }
 }

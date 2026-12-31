@@ -1,7 +1,7 @@
 use std::{
   sync::{Arc, Mutex, mpsc},
   thread,
-  time::Duration,
+  time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,19 @@ const DEFAULT_SERVER_ADDRESSES: [&str; 2] = [
 
 const STOPPED_BY_USER: &str = "用户已停止当前任务";
 const UI_CONFIG_FILE: &str = "ui.json";
+/// 日志区域最多保留的原始字节数，避免超大日志拖慢解析与界面排版。
+const MAX_COMMAND_OUTPUT_BYTES: usize = 96 * 1024;
+/// 日志区域最多保留的行数。
+const MAX_COMMAND_OUTPUT_LINES: usize = 1200;
+const OUTPUT_TRUNCATED_NOTICE: &str = "\x1b[2m… 较早的日志已省略 …\x1b[0m\n";
+/// 单次轮询从通道读取的最大字节数，防止突发大量输出阻塞界面事件循环。
+const MAX_OUTPUT_BYTES_PER_POLL: usize = 1024 * 1024;
+/// 合并小消息后再追加，减少重复裁剪和扫描。
+const OUTPUT_FLUSH_BYTES: usize = 32 * 1024;
+/// 日志界面的刷新间隔，日志暴涨时自动降频渲染。
+const OUTPUT_RENDER_INTERVAL: Duration = Duration::from_millis(200);
+/// 检查清屏控制序列时回看的旧日志尾部长度，用于处理跨分块的转义序列。
+const CLEAR_SCAN_TAIL_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GuiCommand {
@@ -405,12 +418,13 @@ slint::slint! {
         in-out property <string> current-dir-path: "";
         in-out property <string> status: "就绪";
         in-out property <[CommandEntry]> commands: [];
-        in-out property <string> output: "";
+        in-out property <bool> has-output: false;
         in-out property <styled-text> styled-output: @markdown("");
         in-out property <bool> follow-output: true;
         callback select-command(int);
         callback run-command(int);
         callback stop-command();
+        callback clear-output();
         callback open-link(string);
         callback open-package();
         callback save-server(string);
@@ -668,6 +682,12 @@ slint::slint! {
                                 enabled: root.active-running;
                                 clicked => { root.stop-command(); }
                             }
+                            AppButton {
+                                text: "清空日志";
+                                primary: false;
+                                enabled: root.has-output;
+                                clicked => { root.clear-output(); }
+                            }
                             Rectangle {
                                 horizontal-stretch: 1;
                             }
@@ -720,7 +740,7 @@ slint::slint! {
                                     }
                                 }
                             }
-                            if root.output == "": Text {
+                            if root.has-output == false: Text {
                                 text: "当前指令暂无日志，点击上方按钮开始执行。";
                                 color: #9ca3af;
                                 horizontal-alignment: center;
@@ -928,6 +948,8 @@ pub fn run() -> MyResult<()> {
     render_active_command(&ui, &guard);
   }
 
+  let mut pending_output_render = false;
+  let mut last_output_render: Option<Instant> = None;
   let timer = Timer::default();
   timer.start(TimerMode::Repeated, Duration::from_millis(100), {
     let ui_weak = ui.as_weak();
@@ -943,19 +965,31 @@ pub fn run() -> MyResult<()> {
       let active_index = guard.active_command.index();
       let mut list_changed = false;
       let mut active_changed = false;
+      let mut active_finished = false;
 
       for (index, command_state) in guard.commands.iter_mut().enumerate() {
         let mut received = String::new();
+        let mut consumed_bytes = 0usize;
         if let Some(receiver) = command_state.output_receiver.as_ref() {
-          for message in receiver.try_iter() {
-            received.push_str(&message);
+          while consumed_bytes < MAX_OUTPUT_BYTES_PER_POLL {
+            match receiver.try_recv() {
+              Ok(message) => {
+                consumed_bytes += message.len();
+                received.push_str(&message);
+                if received.len() >= OUTPUT_FLUSH_BYTES {
+                  append_command_output(&mut command_state.output, &received);
+                  received.clear();
+                }
+              }
+              Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => break,
+            }
           }
         }
         if !received.is_empty() {
-          command_state.output.push_str(&received);
-          if active_index == index {
-            active_changed = true;
-          }
+          append_command_output(&mut command_state.output, &received);
+        }
+        if consumed_bytes > 0 && active_index == index {
+          active_changed = true;
         }
       }
 
@@ -980,9 +1014,11 @@ pub fn run() -> MyResult<()> {
         command_state.output_receiver = None;
         command_state.status = status.clone();
         command_state.output.push_str(&format!("\n{status}\n"));
+        trim_command_output(&mut command_state.output);
         list_changed = true;
         if guard.active_command == finished.command {
           active_changed = true;
+          active_finished = true;
         }
         latest_status = Some(status);
       }
@@ -994,7 +1030,14 @@ pub fn run() -> MyResult<()> {
         }
       }
       if active_changed {
+        pending_output_render = true;
+      }
+      let render_due =
+        last_output_render.map_or(true, |last| last.elapsed() >= OUTPUT_RENDER_INTERVAL);
+      if pending_output_render && (active_finished || render_due) {
         render_active_command(&ui, &guard);
+        pending_output_render = false;
+        last_output_render = Some(Instant::now());
       }
 
       let finished_threads = {
@@ -1166,6 +1209,7 @@ pub fn run() -> MyResult<()> {
           command_state.output_receiver = None;
           command_state.status = status.clone();
           command_state.output.push_str(&format!("\n{status}\n"));
+          trim_command_output(&mut command_state.output);
           sync_command_list(&ui, &guard);
           render_active_command(&ui, &guard);
           ui.set_status(status.into());
@@ -1193,9 +1237,10 @@ pub fn run() -> MyResult<()> {
         && cancel.send(true).is_ok()
       {
         command_state.status = "正在停止…".to_string();
-        command_state
-          .output
-          .push_str("收到停止请求，正在结束当前任务\n");
+        append_command_output(
+          &mut command_state.output,
+          "收到停止请求，正在结束当前任务\n",
+        );
         sync_command_list(&ui, &guard);
         render_active_command(&ui, &guard);
         ui.set_status(format!("正在停止：{title}").into());
@@ -1203,6 +1248,25 @@ pub fn run() -> MyResult<()> {
     }
   });
 
+  ui.on_clear_output({
+    let ui_weak = ui.as_weak();
+    let state = state.clone();
+    move || {
+      let Some(ui) = ui_weak.upgrade() else {
+        return;
+      };
+      let mut guard = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let command = guard.active_command;
+      let command_state = &mut guard.commands[command.index()];
+      command_state.output.clear();
+      if let Some(receiver) = command_state.output_receiver.as_ref() {
+        while receiver.try_recv().is_ok() {}
+      }
+      render_active_command(&ui, &guard);
+    }
+  });
   ui.on_save_server({
     let ui_weak = ui.as_weak();
     move |address| {
@@ -1284,9 +1348,7 @@ pub fn run() -> MyResult<()> {
               .lock()
               .unwrap_or_else(std::sync::PoisonError::into_inner);
             let index = guard.active_command.index();
-            guard.commands[index]
-              .output
-              .push_str(&format!("\n{message}\n"));
+            append_command_output(&mut guard.commands[index].output, &format!("\n{message}\n"));
             render_active_command(&ui, &guard);
           }) {
             eprintln!("更新 Slint 界面状态失败：{error}");
@@ -1365,7 +1427,7 @@ fn render_active_command(ui: &MainWindow, state: &UiState) {
   ui.set_active_action_label(command.action_label().into());
   ui.set_active_running(command_state.running);
   ui.set_active_status(command_state.status.clone().into());
-  update_display_output(ui, command_state.output.clone());
+  update_display_output(ui, &command_state.output);
 }
 
 fn string_model(values: Vec<String>) -> slint::ModelRc<slint::SharedString> {
@@ -1658,13 +1720,90 @@ fn linkify_output(output: &str) -> String {
   super::ansi::ansi_to_markdown(output)
 }
 
-fn update_display_output(ui: &MainWindow, output: String) {
-  ui.set_output(output.clone().into());
-  let markdown = linkify_output(&output);
+fn append_command_output(output: &mut String, incoming: &str) {
+  if incoming.is_empty() {
+    return;
+  }
+  let old_len = output.len();
+  let mut scan_from = old_len.saturating_sub(CLEAR_SCAN_TAIL_BYTES);
+  while !output.is_char_boundary(scan_from) {
+    scan_from += 1;
+  }
+  let tail_has_escape = output[scan_from..]
+    .as_bytes()
+    .iter()
+    .rev()
+    .take(64)
+    .any(|byte| *byte == 0x1b);
+  let incoming_has_control = incoming
+    .as_bytes()
+    .iter()
+    .any(|byte| matches!(*byte, 0x1b | 0x0c));
+  output.push_str(incoming);
+  if tail_has_escape || incoming_has_control {
+    let tail = &output[scan_from..];
+    let remaining = super::ansi::strip_before_last_clear(tail);
+    if remaining.len() != tail.len() {
+      let remaining_len = remaining.len();
+      let remaining_start = output.len() - remaining_len;
+      output.drain(..remaining_start);
+    }
+  }
+  trim_command_output(output);
+}
+
+fn trim_command_output(output: &mut String) {
+  if output.len() <= MAX_COMMAND_OUTPUT_BYTES
+    && output.bytes().filter(|byte| *byte == b'\n').count() <= MAX_COMMAND_OUTPUT_LINES
+  {
+    return;
+  }
+
+  let mut trim_start = 0usize;
+  let mut newline_count = 0usize;
+  for (index, byte) in output.bytes().enumerate().rev() {
+    if byte == b'\n' {
+      newline_count += 1;
+      if newline_count > MAX_COMMAND_OUTPUT_LINES {
+        trim_start = index + 1;
+        break;
+      }
+    }
+  }
+
+  if output.len().saturating_sub(trim_start) > MAX_COMMAND_OUTPUT_BYTES {
+    let mut start = output.len() - MAX_COMMAND_OUTPUT_BYTES;
+    while !output.is_char_boundary(start) {
+      start += 1;
+    }
+    if let Some(offset) = output[start..].find('\n') {
+      start += offset + 1;
+    } else if let Some(offset) = output[start..].find('\x1b') {
+      start += offset;
+    }
+    trim_start = trim_start.max(start);
+  }
+
+  if trim_start == 0 {
+    return;
+  }
+  if trim_start >= output.len() {
+    output.clear();
+  } else {
+    output.drain(..trim_start);
+  }
+  if !output.starts_with(OUTPUT_TRUNCATED_NOTICE) {
+    output.insert_str(0, OUTPUT_TRUNCATED_NOTICE);
+  }
+}
+
+fn update_display_output(ui: &MainWindow, output: &str) {
+  ui.set_has_output(!output.is_empty());
+  let markdown = linkify_output(output);
   match slint::StyledText::from_markdown(&markdown) {
     Ok(styled_output) => ui.set_styled_output(styled_output),
     Err(error) => {
-      let plain_output = super::ansi::ansi_to_plain_text(&output);
+      let plain_output = super::ansi::ansi_to_plain_text(output);
       ui.set_styled_output(slint::StyledText::from_plain_text(&plain_output));
       ui.set_status(format!("日志格式化失败：{error}").into());
     }
@@ -1673,9 +1812,9 @@ fn update_display_output(ui: &MainWindow, output: String) {
 #[cfg(test)]
 mod tests {
   use super::{
-    DEFAULT_SERVER_ADDRESSES, GUI_COMMANDS, GuiCommand, UiConfig, command_for_action,
-    latest_package_name, linkify_output, load_ui_config_from, open_package_in_explorer,
-    parse_server_addresses, remove_server_address_from,
+    DEFAULT_SERVER_ADDRESSES, GUI_COMMANDS, GuiCommand, UiConfig, append_command_output,
+    command_for_action, latest_package_name, linkify_output, load_ui_config_from,
+    open_package_in_explorer, parse_server_addresses, remove_server_address_from,
     save_server_address_to, select_latest_package, write_ui_config_to,
   };
   use crate::client::argment::{SubCmd, UploadArgs};
@@ -1898,6 +2037,37 @@ mod tests {
 
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(directory).unwrap();
+  }
+
+  #[test]
+  fn output_is_trimmed_to_recent_lines_and_valid_utf8() {
+    let mut output = String::new();
+    for index in 0..3000 {
+      append_command_output(&mut output, &format!("日志行 {index}：中文内容\n"));
+    }
+    assert!(output.starts_with(super::OUTPUT_TRUNCATED_NOTICE));
+    assert!(output.len() <= super::MAX_COMMAND_OUTPUT_BYTES + 1024);
+    assert!(output.contains("日志行 2999：中文内容"));
+    assert!(
+      output.bytes().filter(|byte| *byte == b'\n').count() <= super::MAX_COMMAND_OUTPUT_LINES + 2
+    );
+    assert!(std::str::from_utf8(output.as_bytes()).is_ok());
+  }
+
+  #[test]
+  fn streamed_clear_sequences_clear_existing_output() {
+    let mut output = "old line\n".to_string();
+    append_command_output(&mut output, "\x1b[");
+    assert_eq!(output, "old line\n\x1b[");
+    append_command_output(&mut output, "2Jnew line");
+    assert_eq!(output, "new line");
+    append_command_output(&mut output, " continued");
+    assert_eq!(output, "new line continued");
+
+    append_command_output(&mut output, "\x1bcreset");
+    assert_eq!(output, "reset");
+    append_command_output(&mut output, "\x1b[2J");
+    assert!(output.is_empty());
   }
 
   #[test]

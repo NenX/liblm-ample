@@ -348,10 +348,10 @@ fn spawn_command(mut command: Command) -> io::Result<CommandChild> {
   let mut output_tasks = Vec::new();
   if let Some(sender) = output_sender {
     if let Some(stdout) = child.stdout.take() {
-      output_tasks.push(spawn_output_reader(stdout, sender.clone(), "stdout"));
+      output_tasks.push(spawn_output_reader(stdout, sender.clone()));
     }
     if let Some(stderr) = child.stderr.take() {
-      output_tasks.push(spawn_output_reader(stderr, sender, "stderr"));
+      output_tasks.push(spawn_output_reader(stderr, sender));
     }
   }
 
@@ -362,11 +362,7 @@ fn spawn_command(mut command: Command) -> io::Result<CommandChild> {
     output_tasks,
   })
 }
-fn spawn_output_reader<R>(
-  stream: R,
-  sender: mpsc::Sender<String>,
-  prefix: &'static str,
-) -> JoinHandle<io::Result<()>>
+fn spawn_output_reader<R>(stream: R, sender: mpsc::Sender<String>) -> JoinHandle<io::Result<()>>
 where
   R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
@@ -374,9 +370,6 @@ where
     let mut reader = BufReader::new(stream);
     let mut chunk = [0; 4096];
     let mut pending = Vec::new();
-    if sender.send(format!("[{prefix}]\n")).is_err() {
-      return Ok(());
-    }
     loop {
       let bytes_read = reader.read(&mut chunk).await?;
       if bytes_read == 0 {
@@ -452,7 +445,7 @@ mod tests {
   async fn output_reader_streams_chunks_without_waiting_for_newlines() {
     let (writer, reader) = tokio::io::duplex(128);
     let (sender, receiver) = mpsc::channel();
-    let reader_task = spawn_output_reader(reader, sender, "stdout");
+    let reader_task = spawn_output_reader(reader, sender);
     let mut writer = writer;
 
     writer.write_all(b"partial output").await.unwrap();
